@@ -1,4 +1,4 @@
-use crate::db::Db;
+use crate::db::{AlbumRecord, Db};
 use crate::error::{AppError, AppResult};
 use crate::layout::{load_album, load_album_spreads, SpreadItemRecord, SpreadRecord};
 use image::codecs::jpeg::JpegEncoder;
@@ -6,7 +6,7 @@ use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,17 @@ use tauri::{AppHandle, Emitter};
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExportOptions {
     pub album_id: i64,
+    pub output_dir: String,
+    pub export_jpegs: bool,
+    pub group_jpegs_by_size: bool,
+    pub export_pdf: bool,
+    pub pdf_mode: String, // "guide" | "print"
+    pub dpi: u32,
+    pub jpeg_quality: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchExportOptions {
     pub output_dir: String,
     pub export_jpegs: bool,
     pub group_jpegs_by_size: bool,
@@ -38,6 +49,24 @@ pub struct ExportResult {
     pub jpegs_written: usize,
     pub pdf_path: Option<String>,
     pub manifest_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AlbumExportSummary {
+    pub album_id: i64,
+    pub album_name: String,
+    pub output_dir: String,
+    pub jpegs_written: usize,
+    pub pdf_path: Option<String>,
+    pub manifest_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchExportResult {
+    pub output_dir: String,
+    pub total_jpegs_written: usize,
+    pub albums_exported: Vec<AlbumExportSummary>,
+    pub skipped_albums: Vec<String>,
 }
 
 /// Loads full-resolution oriented sRGB image directly from the original file on disk.
@@ -133,30 +162,73 @@ fn sanitize_filename(name: &str) -> String {
         .collect()
 }
 
-pub fn export_album(
-    app: &AppHandle,
-    db: &Db,
-    options: &ExportOptions,
-) -> AppResult<ExportResult> {
-    let album = load_album(db, options.album_id)?;
-    let spreads = load_album_spreads(db, options.album_id)?;
-    if spreads.is_empty() {
-        return Err(AppError::Message(
-            "Album has no spreads to export yet.".into(),
-        ));
+/// Sanitizes an album name for use as a readable subfolder name across macOS/Windows/Linux.
+fn sanitize_folder_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "Album".to_string()
+    } else {
+        trimmed.to_string()
     }
+}
 
-    let dpi = options.dpi.clamp(150, 600);
-    let quality = options.jpeg_quality.clamp(70, 98);
+fn unique_folder_name(name: &str, used_lower: &mut HashSet<String>) -> String {
+    let base = sanitize_folder_name(name);
+    if used_lower.insert(base.to_lowercase()) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{} ({})", base, n);
+        if used_lower.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
 
-    // Build album export subfolder cleanly
+struct CoreExportSettings<'a> {
+    export_jpegs: bool,
+    group_jpegs_by_size: bool,
+    export_pdf: bool,
+    pdf_mode: &'a str,
+    dpi: u32,
+    jpeg_quality: u8,
+}
+
+fn export_album_into_dir<F>(
+    db: &Db,
+    album: &AlbumRecord,
+    spreads: &[SpreadRecord],
+    base_dir: &Path,
+    settings: &CoreExportSettings<'_>,
+    step: &mut usize,
+    label_prefix: &str,
+    emit: &F,
+) -> AppResult<ExportResult>
+where
+    F: Fn(usize, &str, &str),
+{
+    let dpi = settings.dpi.clamp(150, 600);
+    let quality = settings.jpeg_quality.clamp(70, 98);
     let safe_album = sanitize_filename(&album.name);
-    let base_dir = PathBuf::from(&options.output_dir).join(format!("{}_export", safe_album));
-    std::fs::create_dir_all(&base_dir)?;
+
+    std::fs::create_dir_all(base_dir)?;
 
     // Resolve original paths on disk for all placed photos
     let photo_paths: HashMap<i64, String> = {
-        let conn = db.conn.lock().map_err(|e| AppError::Message(e.to_string()))?;
+        let conn = db
+            .conn
+            .lock()
+            .map_err(|e| AppError::Message(e.to_string()))?;
         let mut stmt = conn.prepare(
             "SELECT DISTINCT p.id, p.path
              FROM spread_items si
@@ -164,7 +236,7 @@ pub fn export_album(
              JOIN photos p ON p.id = si.photo_id
              WHERE s.album_id = ?1",
         )?;
-        let rows = stmt.query_map(params![options.album_id], |r| {
+        let rows = stmt.query_map(params![album.id], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?;
         let mut map = HashMap::new();
@@ -174,24 +246,6 @@ pub fn export_album(
         }
         map
     };
-
-    let total_items: usize = spreads.iter().map(|s| s.items.len()).sum();
-    let total_steps = total_items + if options.export_pdf { spreads.len() } else { 0 };
-    let mut step = 0usize;
-
-    let emit = |cur: usize, stage: &str, msg: &str| {
-        let _ = app.emit(
-            "export-progress",
-            ExportProgress {
-                current: cur,
-                total: total_steps.max(1),
-                stage: stage.to_string(),
-                message: msg.to_string(),
-            },
-        );
-    };
-
-    emit(0, "preparing", "Preparing print export...");
 
     let mut jpegs_written = 0usize;
     let mut manifest_lines = vec![
@@ -207,7 +261,7 @@ pub fn export_album(
     // Cache rendered JPEG bytes per spread_item_id for PDF embedding without decoding twice
     let mut pdf_item_jpegs: HashMap<i64, (Vec<u8>, u32, u32)> = HashMap::new();
 
-    for sp in &spreads {
+    for sp in spreads {
         let sp_num = sp.position + 1;
         manifest_lines.push(format!(
             "=== Spread {:02} (pp. {}-{}){} ===",
@@ -222,11 +276,11 @@ pub fn export_album(
         ));
 
         for (idx, item) in sp.items.iter().enumerate() {
-            step += 1;
+            *step += 1;
             emit(
-                step,
+                *step,
                 "jpegs",
-                &format!("Processing Spread {} · {}", sp_num, item.file_name),
+                &format!("{}Processing Spread {} · {}", label_prefix, sp_num, item.file_name),
             );
 
             let Some(orig_path_str) = photo_paths.get(&item.photo_id) else {
@@ -260,8 +314,8 @@ pub fn export_album(
 
             let jpeg_bytes = encode_jpeg_bytes(&rendered, quality)?;
 
-            if options.export_jpegs {
-                let prints_dir = if options.group_jpegs_by_size {
+            if settings.export_jpegs {
+                let prints_dir = if settings.group_jpegs_by_size {
                     base_dir.join("prints").join(&mode_tag)
                 } else {
                     base_dir.join("prints")
@@ -271,7 +325,7 @@ pub fn export_album(
                 jpegs_written += 1;
             }
 
-            if options.export_pdf {
+            if settings.export_pdf {
                 // For PDF embedding, use a clean 200-300 DPI JPEG (cap at 2400px for reasonable PDF size)
                 let pdf_img = if rw > 2400 || rh > 2400 {
                     rendered.thumbnail(2400, 2400)
@@ -312,9 +366,13 @@ pub fn export_album(
     std::fs::write(&manifest_path, manifest_lines.join("\n"))?;
 
     let mut pdf_path_out: Option<String> = None;
-    if options.export_pdf {
-        emit(step, "pdf", "Assembling print-ready PDF...");
-        let suffix = if options.pdf_mode == "print" {
+    if settings.export_pdf {
+        emit(
+            *step,
+            "pdf",
+            &format!("{}Assembling print-ready PDF...", label_prefix),
+        );
+        let suffix = if settings.pdf_mode == "print" {
             "print"
         } else {
             "gluing_guide"
@@ -325,20 +383,187 @@ pub fn export_album(
             album.page_width_mm,
             album.page_height_mm,
             album.margin_mm,
-            &spreads,
+            spreads,
             &pdf_item_jpegs,
-            options.pdf_mode != "print",
+            settings.pdf_mode != "print",
         )?;
+        *step += spreads.len();
         pdf_path_out = Some(pdf_file.to_string_lossy().to_string());
     }
-
-    emit(total_steps.max(1), "done", "Export complete");
 
     Ok(ExportResult {
         output_dir: base_dir.to_string_lossy().to_string(),
         jpegs_written,
         pdf_path: pdf_path_out,
         manifest_path: manifest_path.to_string_lossy().to_string(),
+    })
+}
+
+pub fn export_album(
+    app: &AppHandle,
+    db: &Db,
+    options: &ExportOptions,
+) -> AppResult<ExportResult> {
+    let album = load_album(db, options.album_id)?;
+    let spreads = load_album_spreads(db, options.album_id)?;
+    if spreads.is_empty() {
+        return Err(AppError::Message(
+            "Album has no spreads to export yet.".into(),
+        ));
+    }
+
+    let safe_album = sanitize_filename(&album.name);
+    let base_dir = PathBuf::from(&options.output_dir).join(format!("{}_export", safe_album));
+
+    let total_items: usize = spreads.iter().map(|s| s.items.len()).sum();
+    let total_steps = total_items + if options.export_pdf { spreads.len() } else { 0 };
+    let mut step = 0usize;
+
+    let emit = |cur: usize, stage: &str, msg: &str| {
+        let _ = app.emit(
+            "export-progress",
+            ExportProgress {
+                current: cur,
+                total: total_steps.max(1),
+                stage: stage.to_string(),
+                message: msg.to_string(),
+            },
+        );
+    };
+
+    emit(0, "preparing", "Preparing print export...");
+
+    let settings = CoreExportSettings {
+        export_jpegs: options.export_jpegs,
+        group_jpegs_by_size: options.group_jpegs_by_size,
+        export_pdf: options.export_pdf,
+        pdf_mode: &options.pdf_mode,
+        dpi: options.dpi,
+        jpeg_quality: options.jpeg_quality,
+    };
+
+    let result = export_album_into_dir(
+        db,
+        &album,
+        &spreads,
+        &base_dir,
+        &settings,
+        &mut step,
+        "",
+        &emit,
+    )?;
+
+    emit(total_steps.max(1), "done", "Export complete");
+    Ok(result)
+}
+
+pub fn export_all_albums(
+    app: &AppHandle,
+    db: &Db,
+    options: &BatchExportOptions,
+) -> AppResult<BatchExportResult> {
+    let summary = db.get_summary()?;
+    if summary.albums.is_empty() {
+        return Err(AppError::Message("No albums in library to export.".into()));
+    }
+
+    let mut ready: Vec<(AlbumRecord, Vec<SpreadRecord>)> = Vec::new();
+    let mut skipped_albums: Vec<String> = Vec::new();
+
+    for album in summary.albums {
+        let spreads = load_album_spreads(db, album.id)?;
+        let placed_count: usize = spreads.iter().map(|s| s.items.len()).sum();
+        if spreads.is_empty() || placed_count == 0 {
+            skipped_albums.push(album.name);
+        } else {
+            ready.push((album, spreads));
+        }
+    }
+
+    if ready.is_empty() {
+        return Err(AppError::Message(
+            "No albums have placed photos on spreads yet.".into(),
+        ));
+    }
+
+    let root_dir = PathBuf::from(&options.output_dir);
+    std::fs::create_dir_all(&root_dir)?;
+
+    let total_steps: usize = ready
+        .iter()
+        .map(|(_, spreads)| {
+            let items: usize = spreads.iter().map(|s| s.items.len()).sum();
+            items + if options.export_pdf { spreads.len() } else { 0 }
+        })
+        .sum();
+    let mut step = 0usize;
+
+    let emit = |cur: usize, stage: &str, msg: &str| {
+        let _ = app.emit(
+            "export-progress",
+            ExportProgress {
+                current: cur,
+                total: total_steps.max(1),
+                stage: stage.to_string(),
+                message: msg.to_string(),
+            },
+        );
+    };
+
+    emit(
+        0,
+        "preparing",
+        &format!("Preparing batch export of {} albums...", ready.len()),
+    );
+
+    let settings = CoreExportSettings {
+        export_jpegs: options.export_jpegs,
+        group_jpegs_by_size: options.group_jpegs_by_size,
+        export_pdf: options.export_pdf,
+        pdf_mode: &options.pdf_mode,
+        dpi: options.dpi,
+        jpeg_quality: options.jpeg_quality,
+    };
+
+    let mut used_folder_names: HashSet<String> = HashSet::new();
+    let mut albums_exported: Vec<AlbumExportSummary> = Vec::with_capacity(ready.len());
+    let mut total_jpegs_written = 0usize;
+    let total_albums = ready.len();
+
+    for (idx, (album, spreads)) in ready.into_iter().enumerate() {
+        let folder_name = unique_folder_name(&album.name, &mut used_folder_names);
+        let album_dir = root_dir.join(&folder_name);
+        let prefix = format!("[{}/{} · {}] ", idx + 1, total_albums, album.name);
+
+        let res = export_album_into_dir(
+            db,
+            &album,
+            &spreads,
+            &album_dir,
+            &settings,
+            &mut step,
+            &prefix,
+            &emit,
+        )?;
+
+        total_jpegs_written += res.jpegs_written;
+        albums_exported.push(AlbumExportSummary {
+            album_id: album.id,
+            album_name: album.name,
+            output_dir: res.output_dir,
+            jpegs_written: res.jpegs_written,
+            pdf_path: res.pdf_path,
+            manifest_path: res.manifest_path,
+        });
+    }
+
+    emit(total_steps.max(1), "done", "Batch export complete");
+
+    Ok(BatchExportResult {
+        output_dir: root_dir.to_string_lossy().to_string(),
+        total_jpegs_written,
+        albums_exported,
+        skipped_albums,
     })
 }
 
@@ -700,5 +925,14 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("/DCTDecode"));
         assert!(text.contains("%%EOF"));
+    }
+
+    #[test]
+    fn sanitizes_and_deduplicates_album_folder_names() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_folder_name("Summer 2025", &mut used), "Summer 2025");
+        assert_eq!(unique_folder_name("summer 2025", &mut used), "summer 2025 (2)");
+        assert_eq!(unique_folder_name("Japan: Kyoto/Tokyo", &mut used), "Japan_ Kyoto_Tokyo");
+        assert_eq!(unique_folder_name("...", &mut used), "Album");
     }
 }

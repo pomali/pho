@@ -1,11 +1,16 @@
 use crate::db::{AlbumRecord, Db, LibrarySummary, PhotoFilter, PhotoRecord, TagRecord};
 use crate::error::{AppError, AppResult};
-use crate::export::{export_album as run_export_album, ExportOptions, ExportResult};
+use crate::export::{
+    export_album as run_export_album, export_all_albums as run_export_all_albums,
+    BatchExportOptions, BatchExportResult, ExportOptions, ExportResult,
+};
 use crate::indexer::{now_unix, recluster_events, scan_folder, ScanProgress};
 use crate::layout::{
-    auto_insert_photos_into_album, auto_layout_album as layout_auto_album, compute_print_dims_mm,
-    fit_photo_in_slot, get_photo_album_contexts, load_album, load_album_spreads,
-    page_template_slots, remove_photos_from_album_spreads, PhotoAlbumSpreadContext, SpreadRecord,
+    apply_page_template_tx, auto_insert_photos_into_album, auto_layout_album as layout_auto_album,
+    compute_print_dims_mm, fit_photo_in_slot, get_photo_album_contexts, load_album,
+    load_album_spreads, move_spread_item as layout_move_spread_item, page_template_slots,
+    rebalance_album_spreads as layout_rebalance_album_spreads, remove_photos_from_album_spreads,
+    PhotoAlbumSpreadContext, SpreadRecord,
 };
 use rusqlite::params;
 use serde::Deserialize;
@@ -42,6 +47,13 @@ pub struct LibraryInfo {
 pub struct LibraryList {
     pub active: String,
     pub libraries: Vec<LibraryInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DatabaseExportResult {
+    pub path: String,
+    pub size_bytes: u64,
+    pub library_id: String,
 }
 
 fn sanitize_library_id(name: &str) -> String {
@@ -155,6 +167,46 @@ pub fn switch_library(state: State<'_, AppState>, id: String) -> AppResult<Libra
     let _ = std::fs::write(state.data_dir.join("active_library.txt"), &safe_id);
 
     read_library_list(&state)
+}
+
+#[tauri::command]
+pub fn export_database(
+    state: State<'_, AppState>,
+    dest_path: String,
+) -> AppResult<DatabaseExportResult> {
+    let trimmed = dest_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Message(
+            "Export destination path cannot be empty".into(),
+        ));
+    }
+    let active_id = state
+        .active_library
+        .read()
+        .map_err(|e| AppError::Message(e.to_string()))?
+        .clone();
+    let active_path = state.libraries_dir.join(format!("{}.db", active_id));
+    let dest = PathBuf::from(trimmed);
+
+    // Guard against overwriting the currently open active database file in-place
+    let same_file = match (std::fs::canonicalize(&active_path), std::fs::canonicalize(&dest)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => active_path == dest,
+    };
+    if same_file {
+        return Err(AppError::Message(
+            "Cannot overwrite the active library database in-place. Choose a different file path."
+                .into(),
+        ));
+    }
+
+    let db = state.current_db()?;
+    let size_bytes = db.export_to(&dest)?;
+    Ok(DatabaseExportResult {
+        path: dest.to_string_lossy().to_string(),
+        size_bytes,
+        library_id: active_id,
+    })
 }
 
 #[tauri::command]
@@ -843,8 +895,6 @@ pub fn apply_page_template(
     template: String,
 ) -> AppResult<Vec<SpreadRecord>> {
     let album = load_album(&*state.current_db()?, album_id)?;
-    let slots = page_template_slots(&album, &side, &template);
-
     {
         let db = state.current_db()?;
         let mut conn = db
@@ -852,46 +902,7 @@ pub fn apply_page_template(
             .lock()
             .map_err(|e| AppError::Message(e.to_string()))?;
         let tx = conn.transaction()?;
-        if side == "right" {
-            tx.execute(
-                "UPDATE spreads SET right_template = ?1 WHERE id = ?2",
-                params![template, spread_id],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE spreads SET left_template = ?1 WHERE id = ?2",
-                params![template, spread_id],
-            )?;
-        }
-
-        let items: Vec<(i64, String, f64, f64)> = {
-            let mut stmt = tx.prepare(
-                "SELECT si.id, si.sizing_mode, si.short_edge_mm, p.aspect_ratio
-                 FROM spread_items si
-                 JOIN photos p ON p.id = si.photo_id
-                 WHERE si.spread_id = ?1 AND si.side = ?2
-                 ORDER BY si.z_index ASC, si.id ASC",
-            )?;
-            let rows = stmt.query_map(params![spread_id, side], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?;
-            let mut list = Vec::new();
-            for r in rows {
-                list.push(r?);
-            }
-            list
-        };
-
-        if !slots.is_empty() {
-            let mut upd = tx.prepare(
-                "UPDATE spread_items SET x_mm = ?1, y_mm = ?2, width_mm = ?3, height_mm = ?4 WHERE id = ?5",
-            )?;
-            for (idx, (item_id, mode, short_mm, ar)) in items.into_iter().enumerate() {
-                let slot = slots[idx % slots.len()];
-                let rect = fit_photo_in_slot(slot, &mode, short_mm, ar);
-                upd.execute(params![rect.x, rect.y, rect.w, rect.h, item_id])?;
-            }
-        }
+        apply_page_template_tx(&tx, &album, spread_id, &side, &template)?;
         tx.commit()?;
     }
 
@@ -1252,8 +1263,51 @@ pub fn auto_layout_album(
     album_id: i64,
     strategy: String,
     max_per_page: usize,
+    layout_mode: Option<String>,
 ) -> AppResult<Vec<SpreadRecord>> {
-    layout_auto_album(&*state.current_db()?, album_id, &strategy, max_per_page)
+    layout_auto_album(
+        &*state.current_db()?,
+        album_id,
+        &strategy,
+        max_per_page,
+        layout_mode.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn rebalance_album_spreads(
+    state: State<'_, AppState>,
+    album_id: i64,
+    max_per_page: usize,
+    layout_mode: String,
+    include_unplaced: bool,
+) -> AppResult<Vec<SpreadRecord>> {
+    layout_rebalance_album_spreads(
+        &*state.current_db()?,
+        album_id,
+        max_per_page,
+        &layout_mode,
+        include_unplaced,
+    )
+}
+
+#[tauri::command]
+pub fn move_spread_item(
+    state: State<'_, AppState>,
+    album_id: i64,
+    item_id: i64,
+    target_spread_id: i64,
+    target_side: String,
+    mode: String,
+) -> AppResult<Vec<SpreadRecord>> {
+    layout_move_spread_item(
+        &*state.current_db()?,
+        album_id,
+        item_id,
+        target_spread_id,
+        &target_side,
+        &mode,
+    )
 }
 
 #[tauri::command]
@@ -1334,6 +1388,18 @@ pub async fn export_album(
 ) -> AppResult<ExportResult> {
     let db = state.current_db()?;
     tauri::async_runtime::spawn_blocking(move || run_export_album(&app, &db, &options))
+        .await
+        .map_err(|e| AppError::Message(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn export_all_albums(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    options: BatchExportOptions,
+) -> AppResult<BatchExportResult> {
+    let db = state.current_db()?;
+    tauri::async_runtime::spawn_blocking(move || run_export_all_albums(&app, &db, &options))
         .await
         .map_err(|e| AppError::Message(e.to_string()))?
 }

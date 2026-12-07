@@ -218,6 +218,38 @@ export interface ExportResult {
   manifest_path: string;
 }
 
+export interface BatchExportOptions {
+  output_dir: string;
+  export_jpegs: boolean;
+  group_jpegs_by_size: boolean;
+  export_pdf: boolean;
+  pdf_mode: "guide" | "print";
+  dpi: number;
+  jpeg_quality: number;
+}
+
+export interface AlbumExportSummary {
+  album_id: number;
+  album_name: string;
+  output_dir: string;
+  jpegs_written: number;
+  pdf_path: string | null;
+  manifest_path: string;
+}
+
+export interface BatchExportResult {
+  output_dir: string;
+  total_jpegs_written: number;
+  albums_exported: AlbumExportSummary[];
+  skipped_albums: string[];
+}
+
+export interface DatabaseExportResult {
+  path: string;
+  size_bytes: number;
+  library_id: string;
+}
+
 export interface LibraryInfo {
   id: string;
   name: string;

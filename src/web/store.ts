@@ -1,6 +1,9 @@
 import type {
   AlbumRecord,
+  BatchExportOptions,
+  BatchExportResult,
   CreateAlbumInput,
+  DatabaseExportResult,
   EventRecord,
   ExportOptions,
   ExportResult,
@@ -18,12 +21,14 @@ import type {
 } from "../types";
 import { analyzeRgba } from "./analysis";
 import { parseJpegExif } from "./exif";
-import { runWebExport } from "./export";
+import { runWebExport, runWebExportAllAlbums } from "./export";
 import { idbDelete, idbGet, idbHasThumb, idbPut } from "./idb";
 import {
+  balancedPageCounts,
   chooseBestTemplate,
   computePrintDimsMm,
   fitPhotoInSlot,
+  layoutUniformPrintsPage,
   makeSpreadItem,
   pageTemplateSlots,
   reflowPageItems,
@@ -1564,7 +1569,8 @@ export async function removeSpreadItem(
 export async function autoLayoutAlbum(
   albumId: number,
   strategy: "time" | "harmony" | "theme",
-  maxPerPage: number
+  maxPerPage: number,
+  layoutMode: "uniform_prints" | "templates" = "uniform_prints"
 ): Promise<SpreadRecord[]> {
   await ensureInit();
   const album = state.albums.find((a) => a.id === albumId);
@@ -1575,6 +1581,7 @@ export async function autoLayoutAlbum(
   );
   const sorted = sortPhotosForAutoLayout(albumPhotos, strategy);
   const perPage = Math.max(1, Math.min(4, maxPerPage || 2));
+  const useUniform = layoutMode === "uniform_prints";
 
   // Replace existing spreads for this album
   state.spreads = state.spreads.filter((s) => s.album_id !== albumId);
@@ -1587,8 +1594,8 @@ export async function autoLayoutAlbum(
     const rightPhotos = sorted.slice(idx, idx + perPage);
     idx += rightPhotos.length;
 
-    const leftTmpl = chooseBestTemplate(leftPhotos);
-    const rightTmpl = chooseBestTemplate(rightPhotos);
+    const leftTmpl = useUniform ? "uniform_prints" : chooseBestTemplate(leftPhotos);
+    const rightTmpl = useUniform ? "uniform_prints" : chooseBestTemplate(rightPhotos);
     const sp: SpreadRecord = {
       id: nextId(),
       album_id: albumId,
@@ -1600,29 +1607,314 @@ export async function autoLayoutAlbum(
       items: [],
     };
 
-    const leftSlots = pageTemplateSlots(album, "left", leftTmpl);
+    const leftRects = useUniform
+      ? layoutUniformPrintsPage(
+          album,
+          "left",
+          leftPhotos.map((p) => p.aspect_ratio)
+        )
+      : (() => {
+          const slots = pageTemplateSlots(album, "left", leftTmpl);
+          return leftPhotos.map((p, i) =>
+            fitPhotoInSlot(
+              slots[i % slots.length],
+              album.default_sizing_mode,
+              album.default_print_short_mm,
+              p.aspect_ratio
+            )
+          );
+        })();
     leftPhotos.forEach((p, i) => {
-      const rect = fitPhotoInSlot(
-        leftSlots[i % leftSlots.length],
-        album.default_sizing_mode,
-        album.default_print_short_mm,
-        p.aspect_ratio
-      );
-      sp.items.push(makeSpreadItem(nextId(), sp.id, p, "left", rect, album, i));
+      sp.items.push(makeSpreadItem(nextId(), sp.id, p, "left", leftRects[i], album, i));
     });
 
-    const rightSlots = pageTemplateSlots(album, "right", rightTmpl);
+    const rightRects = useUniform
+      ? layoutUniformPrintsPage(
+          album,
+          "right",
+          rightPhotos.map((p) => p.aspect_ratio)
+        )
+      : (() => {
+          const slots = pageTemplateSlots(album, "right", rightTmpl);
+          return rightPhotos.map((p, i) =>
+            fitPhotoInSlot(
+              slots[i % slots.length],
+              album.default_sizing_mode,
+              album.default_print_short_mm,
+              p.aspect_ratio
+            )
+          );
+        })();
     rightPhotos.forEach((p, i) => {
-      const rect = fitPhotoInSlot(
-        rightSlots[i % rightSlots.length],
-        album.default_sizing_mode,
-        album.default_print_short_mm,
-        p.aspect_ratio
-      );
-      sp.items.push(makeSpreadItem(nextId(), sp.id, p, "right", rect, album, i));
+      sp.items.push(makeSpreadItem(nextId(), sp.id, p, "right", rightRects[i], album, i));
     });
 
     state.spreads.push(sp);
+  }
+
+  await persist();
+  return getAlbumSpreads(albumId);
+}
+
+export async function rebalanceAlbumSpreads(
+  albumId: number,
+  maxPerPage: number,
+  layoutMode: "uniform_prints" | "templates",
+  includeUnplaced: boolean
+): Promise<SpreadRecord[]> {
+  await ensureInit();
+  const album = state.albums.find((a) => a.id === albumId);
+  if (!album) return [];
+
+  const existing = getAlbumSpreadsSync(albumId);
+  const useUniform = layoutMode === "uniform_prints";
+
+  type OrderedEntry = {
+    photo: PhotoRecord;
+    crop_x: number;
+    crop_y: number;
+    crop_zoom: number;
+    caption: string;
+  };
+  const ordered: OrderedEntry[] = [];
+  const seen = new Set<number>();
+
+  for (const sp of existing) {
+    for (const side of ["left", "right"] as const) {
+      const sideItems = sp.items
+        .filter((it) => it.side === side)
+        .sort((a, b) => a.z_index - b.z_index || a.id - b.id);
+      for (const it of sideItems) {
+        if (seen.has(it.photo_id)) continue;
+        const photo = state.photos.find((p) => p.id === it.photo_id && !p.is_hidden);
+        if (!photo) continue;
+        seen.add(photo.id);
+        ordered.push({
+          photo,
+          crop_x: it.crop_x,
+          crop_y: it.crop_y,
+          crop_zoom: it.crop_zoom,
+          caption: it.caption,
+        });
+      }
+    }
+    for (const it of sp.items) {
+      if (it.side === "left" || it.side === "right" || seen.has(it.photo_id)) continue;
+      const photo = state.photos.find((p) => p.id === it.photo_id && !p.is_hidden);
+      if (!photo) continue;
+      seen.add(photo.id);
+      ordered.push({
+        photo,
+        crop_x: it.crop_x,
+        crop_y: it.crop_y,
+        crop_zoom: it.crop_zoom,
+        caption: it.caption,
+      });
+    }
+  }
+
+  if (includeUnplaced) {
+    const unplaced = state.photos
+      .filter((p) => !p.is_hidden && p.album_ids.includes(albumId) && !seen.has(p.id))
+      .sort((a, b) => a.taken_at - b.taken_at || a.id - b.id);
+    for (const photo of unplaced) {
+      seen.add(photo.id);
+      ordered.push({
+        photo,
+        crop_x: photo.focal_x,
+        crop_y: photo.focal_y,
+        crop_zoom: 1.0,
+        caption: "",
+      });
+    }
+  }
+
+  if (ordered.length === 0) return getAlbumSpreads(albumId);
+
+  const counts = balancedPageCounts(ordered.length, maxPerPage);
+  const pages: OrderedEntry[][] = [];
+  let cursor = 0;
+  for (const cnt of counts) {
+    pages.push(ordered.slice(cursor, cursor + cnt));
+    cursor += cnt;
+  }
+
+  state.spreads = state.spreads.filter((s) => s.album_id !== albumId);
+  const numSpreads = Math.ceil(pages.length / 2);
+
+  for (let spIdx = 0; spIdx < numSpreads; spIdx++) {
+    const leftEntries = pages[spIdx * 2] ?? [];
+    const rightEntries = pages[spIdx * 2 + 1] ?? [];
+    const leftTmpl = useUniform
+      ? "uniform_prints"
+      : chooseBestTemplate(leftEntries.map((e) => e.photo));
+    const rightTmpl = useUniform
+      ? "uniform_prints"
+      : chooseBestTemplate(rightEntries.map((e) => e.photo));
+    const prev = existing[spIdx];
+    const sp: SpreadRecord = {
+      id: nextId(),
+      album_id: albumId,
+      position: spIdx,
+      title: prev?.title ?? "",
+      left_template: leftTmpl,
+      right_template: rightTmpl,
+      background_color: prev?.background_color ?? "#f6f4ef",
+      items: [],
+    };
+
+    for (const [side, entries, tpl] of [
+      ["left", leftEntries, leftTmpl] as const,
+      ["right", rightEntries, rightTmpl] as const,
+    ]) {
+      if (entries.length === 0) continue;
+      const rects = useUniform
+        ? layoutUniformPrintsPage(
+            album,
+            side,
+            entries.map((e) => e.photo.aspect_ratio)
+          )
+        : (() => {
+            const slots = pageTemplateSlots(album, side, tpl);
+            return entries.map((e, i) =>
+              fitPhotoInSlot(
+                slots[i % slots.length],
+                album.default_sizing_mode,
+                album.default_print_short_mm,
+                e.photo.aspect_ratio
+              )
+            );
+          })();
+      entries.forEach((e, i) => {
+        const item = makeSpreadItem(nextId(), sp.id, e.photo, side, rects[i], album, i);
+        item.crop_x = e.crop_x;
+        item.crop_y = e.crop_y;
+        item.crop_zoom = album.default_sizing_mode === "fit_short_edge" ? 1.0 : e.crop_zoom;
+        item.caption = e.caption;
+        sp.items.push(item);
+      });
+    }
+
+    state.spreads.push(sp);
+  }
+
+  await persist();
+  return getAlbumSpreads(albumId);
+}
+
+export async function moveSpreadItem(
+  albumId: number,
+  itemId: number,
+  targetSpreadId: number,
+  targetSide: "left" | "right",
+  mode: "keep" | "shift"
+): Promise<SpreadRecord[]> {
+  await ensureInit();
+  const album = state.albums.find((a) => a.id === albumId);
+  if (!album) return [];
+  const spreads = getAlbumSpreadsSync(albumId);
+  const srcSpread = spreads.find((s) => s.items.some((i) => i.id === itemId));
+  const tgtSpread = spreads.find((s) => s.id === targetSpreadId);
+  if (!srcSpread || !tgtSpread) return getAlbumSpreads(albumId);
+  const srcItem = srcSpread.items.find((i) => i.id === itemId);
+  if (!srcItem) return getAlbumSpreads(albumId);
+  if (srcSpread.id === tgtSpread.id && srcItem.side === targetSide) {
+    return getAlbumSpreads(albumId);
+  }
+
+  const reflowSideAuto = (sp: SpreadRecord, side: "left" | "right") => {
+    const curTpl = side === "right" ? sp.right_template : sp.left_template;
+    const sideItems = sp.items.filter((it) => it.side === side);
+    if (sideItems.length === 0) return;
+    if (curTpl === "uniform_prints") {
+      reflowPageItems(album, sp, side, "uniform_prints");
+    } else {
+      const photos = sideItems
+        .map((it) => state.photos.find((p) => p.id === it.photo_id))
+        .filter((p): p is PhotoRecord => Boolean(p));
+      reflowPageItems(album, sp, side, chooseBestTemplate(photos));
+    }
+  };
+
+  if (mode !== "shift") {
+    const srcSide = (srcItem.side === "right" ? "right" : "left") as "left" | "right";
+    srcSpread.items = srcSpread.items.filter((i) => i.id !== itemId);
+    const tgtCount = tgtSpread.items.filter((i) => i.side === targetSide).length;
+    srcItem.spread_id = tgtSpread.id;
+    srcItem.side = targetSide;
+    srcItem.z_index = tgtCount;
+    tgtSpread.items.push(srcItem);
+    reflowSideAuto(srcSpread, srcSide);
+    reflowSideAuto(tgtSpread, targetSide);
+  } else {
+    type PageSlot = {
+      spread: SpreadRecord;
+      side: "left" | "right";
+      items: typeof srcSpread.items;
+    };
+    const pages: PageSlot[] = [];
+    for (const sp of spreads) {
+      for (const side of ["left", "right"] as const) {
+        const items = sp.items
+          .filter((it) => it.side === side)
+          .sort((a, b) => a.z_index - b.z_index || a.id - b.id);
+        pages.push({ spread: sp, side, items });
+      }
+    }
+    const srcPageIdx = pages.findIndex(
+      (p) => p.spread.id === srcSpread.id && p.side === srcItem.side
+    );
+    const tgtPageIdx = pages.findIndex(
+      (p) => p.spread.id === tgtSpread.id && p.side === targetSide
+    );
+    if (srcPageIdx < 0 || tgtPageIdx < 0) return getAlbumSpreads(albumId);
+
+    const counts = pages.map((p) => p.items.length);
+    const flat: typeof srcSpread.items = [];
+    const pageStarts: number[] = [];
+    for (const p of pages) {
+      pageStarts.push(flat.length);
+      flat.push(...p.items);
+    }
+
+    const flatSrcPos = flat.findIndex((i) => i.id === itemId);
+    if (flatSrcPos >= 0) {
+      const [moved] = flat.splice(flatSrcPos, 1);
+      if (counts[tgtPageIdx] === 0) {
+        counts[srcPageIdx] = Math.max(0, counts[srcPageIdx] - 1);
+        counts[tgtPageIdx] = 1;
+        const insertAt = counts.slice(0, tgtPageIdx).reduce((a, b) => a + b, 0);
+        flat.splice(Math.min(insertAt, flat.length), 0, moved);
+      } else if (tgtPageIdx < srcPageIdx) {
+        flat.splice(Math.min(pageStarts[tgtPageIdx], flat.length), 0, moved);
+      } else {
+        const tgtEnd = pageStarts[tgtPageIdx] + counts[tgtPageIdx] - 1;
+        flat.splice(Math.min(Math.max(0, tgtEnd), flat.length), 0, moved);
+      }
+    }
+
+    // Clear left/right items on all spreads (preserve any "full" items)
+    for (const sp of spreads) {
+      sp.items = sp.items.filter((it) => it.side !== "left" && it.side !== "right");
+    }
+
+    let cursor = 0;
+    pages.forEach((page, pIdx) => {
+      const cnt = counts[pIdx];
+      const slice = flat.slice(cursor, cursor + cnt);
+      cursor += cnt;
+      const oldIds = page.items.map((i) => i.id).join(",");
+      const newIds = slice.map((i) => i.id).join(",");
+      slice.forEach((it, z) => {
+        it.spread_id = page.spread.id;
+        it.side = page.side;
+        it.z_index = z;
+        page.spread.items.push(it);
+      });
+      if (oldIds !== newIds && slice.length > 0) {
+        reflowSideAuto(page.spread, page.side);
+      }
+    });
   }
 
   await persist();
@@ -1700,6 +1992,68 @@ export async function exportAlbum(
     options,
     targetDir
   );
+}
+
+export async function exportAllAlbums(
+  options: BatchExportOptions
+): Promise<BatchExportResult> {
+  await ensureInit();
+  if (state.albums.length === 0) {
+    throw new Error("No albums in library to export.");
+  }
+
+  for (const folder of state.folders) {
+    const handle = folderHandles.get(`${activeLibraryId}:${folder.id}`);
+    if (handle) {
+      await ensureReadPermission(handle, true);
+    }
+  }
+
+  const orderedAlbums = [...state.albums].sort(
+    (a, b) => a.created_at - b.created_at || a.id - b.id
+  );
+  const entries = orderedAlbums.map((album) => ({
+    album,
+    spreads: getAlbumSpreadsSync(album.id),
+  }));
+
+  const targetDir = pendingExportDir;
+  return runWebExportAllAlbums(
+    entries,
+    (pid) => resolvePhotoFile(pid),
+    options,
+    targetDir
+  );
+}
+
+export async function exportDatabase(): Promise<DatabaseExportResult> {
+  await ensureInit();
+  const payload = JSON.stringify(
+    {
+      version: 1,
+      library_id: activeLibraryId,
+      exported_at: new Date().toISOString(),
+      data: state,
+    },
+    null,
+    2
+  );
+  const dateStr = new Date().toISOString().slice(0, 10);
+  const filename = `${activeLibraryId}-backup-${dateStr}.json`;
+  const blob = new Blob([payload], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+  return {
+    path: filename,
+    size_bytes: blob.size,
+    library_id: activeLibraryId,
+  };
 }
 
 export async function getDisconnectedFolders(): Promise<LibraryFolder[]> {

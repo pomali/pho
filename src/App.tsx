@@ -23,17 +23,18 @@ import {
   X,
 } from "lucide-solid";
 import * as api from "./api";
-import type {
-  AlbumRecord,
-  CreateAlbumInput,
-  LanServerStatus,
-  LibraryFolder,
-  LibraryList,
-  LibrarySummary,
-  PhotoFilter,
-  PhotoRecord,
-  ScanProgress,
-  SyncEvent,
+import {
+  formatBytes,
+  type AlbumRecord,
+  type CreateAlbumInput,
+  type LanServerStatus,
+  type LibraryFolder,
+  type LibraryList,
+  type LibrarySummary,
+  type PhotoFilter,
+  type PhotoRecord,
+  type ScanProgress,
+  type SyncEvent,
 } from "./types";
 import { Sidebar } from "./components/Sidebar";
 import { FilterBar } from "./components/FilterBar";
@@ -107,6 +108,11 @@ export default function App() {
     "grid" | "clusters"
   >("grid");
   const [exportOpen, setExportOpen] = createSignal(false);
+  const [exportScope, setExportScope] = createSignal<"single" | "all">("single");
+  const openExportModal = (scope: "single" | "all") => {
+    setExportScope(scope);
+    setExportOpen(true);
+  };
   const [studioAlbumId, setStudioAlbumId] = createSignal<number | null>(null);
   const [studioTargetSpreadId, setStudioTargetSpreadId] = createSignal<
     number | null
@@ -633,6 +639,18 @@ export default function App() {
     }
   };
 
+  const handleExportDatabase = async () => {
+    try {
+      const res = await api.exportDatabase(libraries()?.active);
+      if (!res) return;
+      showToast(
+        `Exported database backup (${formatBytes(res.size_bytes)}) to ${res.path}`
+      );
+    } catch (e) {
+      showToast(`Database export failed: ${String(e)}`);
+    }
+  };
+
   // Command Palette items
   const paletteCommands = createMemo<PaletteCommand[]>(() => {
     const cmds: PaletteCommand[] = [
@@ -771,13 +789,31 @@ export default function App() {
     ];
 
     const activeAlb = activeStudioAlbum();
-    if (activeAlb) {
+    if (!api.isRemote() && activeAlb) {
       cmds.push({
         id: "export-album",
         label: `Export "${activeAlb.name}" for Print (JPEGs + PDF)...`,
         group: "Export",
         accent: activeAlb.accent_color,
-        run: () => setExportOpen(true),
+        run: () => openExportModal("single"),
+      });
+    }
+    if (!api.isRemote() && (summary()?.albums.length ?? 0) > 0) {
+      cmds.push({
+        id: "export-all-albums",
+        label: "Export All Albums for Print (Subfolders by Name)...",
+        group: "Export",
+        run: () => openExportModal("all"),
+      });
+    }
+    if (!api.isRemote()) {
+      cmds.push({
+        id: "export-database",
+        label: api.isTauri()
+          ? "Export Library Database Backup (.db)..."
+          : "Export Library Database Backup (.json)...",
+        group: "Library",
+        run: () => void handleExportDatabase(),
       });
     }
 
@@ -1047,6 +1083,8 @@ export default function App() {
         isRemote={api.isRemote()}
         onSwitchLibrary={handleSwitchLibrary}
         onOpenNewLibrary={() => setNewLibraryOpen(true)}
+        onExportDatabase={() => void handleExportDatabase()}
+        onExportAllAlbums={() => openExportModal("all")}
         onAddFolder={handleAddFolder}
         onRescanFolder={handleRescanFolder}
         onRemoveFolder={handleRemoveFolder}
@@ -1219,7 +1257,7 @@ export default function App() {
             >
               <button
                 class="btn-primary"
-                onClick={() => setExportOpen(true)}
+                onClick={() => openExportModal("single")}
               >
                 <Download size={13} />
                 <span>Export Print Files</span>
@@ -1485,6 +1523,29 @@ export default function App() {
                       setEditingAlbum(a);
                       setNewAlbumOpen(true);
                     }}
+                    onUpdateAlbumDefaults={async (patch) => {
+                      const a = album();
+                      await api.updateAlbum(a.id, {
+                        name: a.name,
+                        description: a.description,
+                        accent_color: a.accent_color,
+                        page_width_mm: a.page_width_mm,
+                        page_height_mm: a.page_height_mm,
+                        margin_mm: a.margin_mm,
+                        gutter_mm: a.gutter_mm,
+                        default_sizing_mode:
+                          patch.default_sizing_mode ??
+                          (a.default_sizing_mode === "fit_short_edge"
+                            ? "fit_short_edge"
+                            : "exact"),
+                        default_print_short_mm:
+                          patch.default_print_short_mm ?? a.default_print_short_mm,
+                        default_print_long_mm:
+                          patch.default_print_long_mm ?? a.default_print_long_mm,
+                        target_photo_count: a.target_photo_count,
+                      });
+                      await refreshAll();
+                    }}
                     onToast={showToast}
                   />
                 }
@@ -1495,7 +1556,7 @@ export default function App() {
                     setStudioTargetSpreadId(spreadId);
                     setWorkspaceMode("studio");
                   }}
-                  onOpenExport={() => setExportOpen(true)}
+                  onOpenExport={() => openExportModal("single")}
                   onToast={showToast}
                 />
               </Show>
@@ -1517,6 +1578,8 @@ export default function App() {
       <ExportModal
         open={exportOpen()}
         album={activeStudioAlbum()}
+        albums={summary()?.albums ?? []}
+        initialScope={exportScope()}
         onClose={() => setExportOpen(false)}
         onToast={showToast}
       />

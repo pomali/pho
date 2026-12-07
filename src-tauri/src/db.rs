@@ -704,6 +704,31 @@ impl Db {
             tags,
         })
     }
+
+    /// Atomically exports a clean, self-contained SQLite backup of this database
+    /// (including all uncheckpointed WAL transactions) to `dest` via `VACUUM INTO`.
+    pub fn export_to(&self, dest: &Path) -> AppResult<u64> {
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        // SQLite's VACUUM INTO requires the destination file not to exist yet.
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+        }
+        let dest_str = dest
+            .to_str()
+            .ok_or_else(|| AppError::Message("Destination path is not valid UTF-8".into()))?;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| AppError::Message(e.to_string()))?;
+        conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        drop(conn);
+        let size = std::fs::metadata(dest)?.len();
+        Ok(size)
+    }
 }
 
 fn parse_csv_ids(s: &str) -> Vec<i64> {
@@ -713,4 +738,48 @@ fn parse_csv_ids(s: &str) -> Vec<i64> {
     s.split(',')
         .filter_map(|part| part.trim().parse::<i64>().ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_to_creates_standalone_sqlite_backup_from_wal_db() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pho_db_export_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let src_path = tmp.join("source.db");
+        let dst_path = tmp.join("backup.db");
+
+        let db = Db::open(&src_path).expect("open source db");
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO albums (name, created_at, updated_at) VALUES (?1, 100, 100)",
+                params!["Summer Trip"],
+            )
+            .unwrap();
+        }
+
+        let size = db.export_to(&dst_path).expect("export db");
+        assert!(size > 0);
+        assert!(dst_path.exists());
+
+        // Open the exported file independently and verify the row exists
+        let backup = Db::open(&dst_path).expect("open backup db");
+        let summary = backup.get_summary().expect("read backup summary");
+        assert_eq!(summary.albums.len(), 1);
+        assert_eq!(summary.albums[0].name, "Summer Trip");
+
+        // Overwriting an existing backup file should also succeed
+        let size2 = db.export_to(&dst_path).expect("re-export db");
+        assert!(size2 > 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

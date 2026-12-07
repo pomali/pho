@@ -1,10 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { openPath } from "@tauri-apps/plugin-opener";
 import type {
   AlbumRecord,
+  BatchExportOptions,
+  BatchExportResult,
   CreateAlbumInput,
+  DatabaseExportResult,
   ExportOptions,
   ExportResult,
   LanServerStatus,
@@ -401,14 +404,61 @@ export function removeSpreadItem(
 export function autoLayoutAlbum(
   albumId: number,
   strategy: "time" | "harmony" | "theme",
-  maxPerPage: number
+  maxPerPage: number,
+  layoutMode: "uniform_prints" | "templates" = "uniform_prints"
 ): Promise<SpreadRecord[]> {
   if (!isTauri() && !isRemote()) {
-    return webStore.autoLayoutAlbum(albumId, strategy, maxPerPage);
+    return webStore.autoLayoutAlbum(albumId, strategy, maxPerPage, layoutMode);
   }
   return invokeMut<SpreadRecord[]>(
     "auto_layout_album",
-    { albumId, strategy, maxPerPage },
+    { albumId, strategy, maxPerPage, layoutMode },
+    "spreads",
+    albumId
+  );
+}
+
+export function rebalanceAlbumSpreads(
+  albumId: number,
+  maxPerPage: number,
+  layoutMode: "uniform_prints" | "templates",
+  includeUnplaced: boolean
+): Promise<SpreadRecord[]> {
+  if (!isTauri() && !isRemote()) {
+    return webStore.rebalanceAlbumSpreads(
+      albumId,
+      maxPerPage,
+      layoutMode,
+      includeUnplaced
+    );
+  }
+  return invokeMut<SpreadRecord[]>(
+    "rebalance_album_spreads",
+    { albumId, maxPerPage, layoutMode, includeUnplaced },
+    "spreads",
+    albumId
+  );
+}
+
+export function moveSpreadItem(
+  albumId: number,
+  itemId: number,
+  targetSpreadId: number,
+  targetSide: "left" | "right",
+  mode: "keep" | "shift"
+): Promise<SpreadRecord[]> {
+  if (!isTauri() && !isRemote()) {
+    return webStore.moveSpreadItem(
+      albumId,
+      itemId,
+      targetSpreadId,
+      targetSide,
+      mode
+    );
+  }
+  return invokeMut<SpreadRecord[]>(
+    "move_spread_item",
+    { albumId, itemId, targetSpreadId, targetSide, mode },
     "spreads",
     albumId
   );
@@ -452,6 +502,41 @@ export function exportAlbum(options: ExportOptions): Promise<ExportResult> {
   }
   if (!isTauri()) return webStore.exportAlbum(options);
   return invoke<ExportResult>("export_album", { options });
+}
+
+export function exportAllAlbums(
+  options: BatchExportOptions
+): Promise<BatchExportResult> {
+  if (isRemote()) {
+    return Promise.reject(
+      new Error("Print export writes to disk and is only available on the host.")
+    );
+  }
+  if (!isTauri()) return webStore.exportAllAlbums(options);
+  return invoke<BatchExportResult>("export_all_albums", { options });
+}
+
+export async function exportDatabase(
+  activeLibraryId?: string
+): Promise<DatabaseExportResult | null> {
+  if (isRemote()) {
+    throw new Error("Database export is only available on the host.");
+  }
+  if (!isTauri()) return webStore.exportDatabase();
+  const dateStr = new Date().toISOString().slice(0, 10);
+  const libId = activeLibraryId || "default";
+  const destPath = await save({
+    title: "Export Library Database Backup",
+    defaultPath: `${libId}-backup-${dateStr}.db`,
+    filters: [
+      {
+        name: "SQLite Database",
+        extensions: ["db", "sqlite"],
+      },
+    ],
+  });
+  if (!destPath) return null;
+  return invoke<DatabaseExportResult>("export_database", { destPath });
 }
 
 export async function revealPath(path: string): Promise<void> {

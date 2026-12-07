@@ -959,11 +959,43 @@ fn dispatch_db_command(
             let album_id: i64 = arg(body, "albumId")?;
             let strategy: String = arg(body, "strategy")?;
             let max_per_page: usize = arg(body, "maxPerPage")?;
+            let layout_mode: Option<String> = opt_arg(body, "layoutMode")?;
             let v = to_val(commands::auto_layout_album(
                 state,
                 album_id,
                 strategy,
                 max_per_page,
+                layout_mode,
+            ))?;
+            Ok((v, Some(("spreads", Some(album_id)))))
+        }
+        "rebalance_album_spreads" => {
+            let album_id: i64 = arg(body, "albumId")?;
+            let max_per_page: usize = arg(body, "maxPerPage")?;
+            let layout_mode: String = arg(body, "layoutMode")?;
+            let include_unplaced: bool = arg(body, "includeUnplaced")?;
+            let v = to_val(commands::rebalance_album_spreads(
+                state,
+                album_id,
+                max_per_page,
+                layout_mode,
+                include_unplaced,
+            ))?;
+            Ok((v, Some(("spreads", Some(album_id)))))
+        }
+        "move_spread_item" => {
+            let album_id: i64 = arg(body, "albumId")?;
+            let item_id: i64 = arg(body, "itemId")?;
+            let target_spread_id: i64 = arg(body, "targetSpreadId")?;
+            let target_side: String = arg(body, "targetSide")?;
+            let mode: String = arg(body, "mode")?;
+            let v = to_val(commands::move_spread_item(
+                state,
+                album_id,
+                item_id,
+                target_spread_id,
+                target_side,
+                mode,
             ))?;
             Ok((v, Some(("spreads", Some(album_id)))))
         }

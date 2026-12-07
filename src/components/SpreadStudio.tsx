@@ -8,11 +8,14 @@ import {
   onMount,
 } from "solid-js";
 import {
+  ArrowLeft,
   ArrowLeftRight,
+  ArrowRight,
   BookOpen,
   Crop,
   Crosshair,
   Grid,
+  LayoutGrid,
   Plus,
   Redo2,
   Settings2,
@@ -28,6 +31,7 @@ import {
   PRINT_SIZE_PRESETS,
   thumbUrl,
   type AlbumRecord,
+  type CreateAlbumInput,
   type PhotoRecord,
   type SpreadItemRecord,
   type SpreadRecord,
@@ -38,6 +42,7 @@ interface SpreadStudioProps {
   albumPhotos: PhotoRecord[];
   initialSpreadId?: number | null;
   onEditAlbum: (album: AlbumRecord) => void;
+  onUpdateAlbumDefaults?: (patch: Partial<CreateAlbumInput>) => Promise<void>;
   onToast: (msg: string) => void;
 }
 
@@ -52,6 +57,7 @@ interface DragState {
   origH: number;
   origCropX: number;
   origCropY: number;
+  origCropZoom: number;
   sizingMode: string;
   aspectRatio: number;
 }
@@ -64,6 +70,7 @@ interface LiveGeom {
   height_mm: number;
   crop_x: number;
   crop_y: number;
+  crop_zoom: number;
 }
 
 export function SpreadStudio(props: SpreadStudioProps) {
@@ -79,10 +86,31 @@ export function SpreadStudio(props: SpreadStudioProps) {
     "time" | "harmony" | "theme"
   >("time");
   const [autoMaxPerPage, setAutoMaxPerPage] = createSignal(2);
+  const [autoLayoutMode, setAutoLayoutMode] = createSignal<
+    "uniform_prints" | "templates"
+  >("uniform_prints");
+  const [rebalanceOpen, setRebalanceOpen] = createSignal(false);
+  const [rebalanceMaxPerPage, setRebalanceMaxPerPage] = createSignal(2);
+  const [rebalanceLayoutMode, setRebalanceLayoutMode] = createSignal<
+    "uniform_prints" | "templates"
+  >("uniform_prints");
+  const [rebalanceIncludeUnplaced, setRebalanceIncludeUnplaced] =
+    createSignal(true);
+  const [moveTargetSpreadId, setMoveTargetSpreadId] = createSignal<
+    number | "new"
+  >("new");
+  const [moveTargetSide, setMoveTargetSide] = createSignal<"left" | "right">(
+    "left"
+  );
+  const [filmstripDropTarget, setFilmstripDropTarget] = createSignal<{
+    spreadId: number;
+    side: "left" | "right";
+  } | null>(null);
   const [liveGeom, setLiveGeom] = createSignal<LiveGeom | null>(null);
   const [undoStack, setUndoStack] = createSignal<SpreadRecord[][]>([]);
   const [redoStack, setRedoStack] = createSignal<SpreadRecord[][]>([]);
   const [undoBusy, setUndoBusy] = createSignal(false);
+  let wheelCommitTimer: number | undefined;
 
   const cloneSpreads = (list: SpreadRecord[]): SpreadRecord[] =>
     list.map((sp) => ({
@@ -216,6 +244,16 @@ export function SpreadStudio(props: SpreadStudioProps) {
       ) {
         return;
       }
+      if (e.key === "Escape") {
+        if (cropMode()) {
+          setCropMode(false);
+          return;
+        }
+        if (swapSourceId() !== null) {
+          setSwapSourceId(null);
+          return;
+        }
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) {
@@ -336,7 +374,8 @@ export function SpreadStudio(props: SpreadStudioProps) {
     const list = await api.autoLayoutAlbum(
       props.album.id,
       autoStrategy(),
-      autoMaxPerPage()
+      autoMaxPerPage(),
+      autoLayoutMode()
     );
     setSpreads(list);
     setActiveSpreadId(list[0]?.id ?? null);
@@ -346,6 +385,156 @@ export function SpreadStudio(props: SpreadStudioProps) {
       `Generated ${list.length} spread${list.length === 1 ? "" : "s"} by ${autoStrategy()}`
     );
   };
+
+  const handleRebalance = async () => {
+    if (props.albumPhotos.length === 0 && spreads().every((s) => s.items.length === 0)) {
+      props.onToast("No photos to rebalance");
+      return;
+    }
+    pushUndo();
+    const list = await api.rebalanceAlbumSpreads(
+      props.album.id,
+      rebalanceMaxPerPage(),
+      rebalanceLayoutMode(),
+      rebalanceIncludeUnplaced()
+    );
+    setSpreads(list);
+    if (list.length > 0 && !list.some((s) => s.id === activeSpreadId())) {
+      setActiveSpreadId(list[0].id);
+    }
+    setSelectedItemId(null);
+    setRebalanceOpen(false);
+    props.onToast(
+      `Rebalanced across ${list.length} spread${list.length === 1 ? "" : "s"} (up to ${rebalanceMaxPerPage()}/page)`
+    );
+  };
+
+  const handleApplyUniformAllSpreads = async () => {
+    const all = spreads();
+    if (all.length === 0) return;
+    pushUndo();
+    let latest = all;
+    for (const sp of all) {
+      if (sp.items.some((i) => i.side === "left")) {
+        latest = await api.applyPageTemplate(
+          props.album.id,
+          sp.id,
+          "left",
+          "uniform_prints"
+        );
+      }
+      if (sp.items.some((i) => i.side === "right")) {
+        latest = await api.applyPageTemplate(
+          props.album.id,
+          sp.id,
+          "right",
+          "uniform_prints"
+        );
+      }
+    }
+    setSpreads(latest);
+    props.onToast("Applied uniform prints layout to all spreads");
+  };
+
+  const handleUpdateAlbumPrintDefaults = async (
+    patch: Partial<CreateAlbumInput>,
+    reflowCurrent = false
+  ) => {
+    if (!props.onUpdateAlbumDefaults) return;
+    await props.onUpdateAlbumDefaults(patch);
+    if (reflowCurrent) {
+      const sp = activeSpread();
+      if (sp) {
+        let latest = spreads();
+        if (sp.left_template === "uniform_prints") {
+          latest = await api.applyPageTemplate(
+            props.album.id,
+            sp.id,
+            "left",
+            "uniform_prints"
+          );
+        }
+        if (sp.right_template === "uniform_prints") {
+          latest = await api.applyPageTemplate(
+            props.album.id,
+            sp.id,
+            "right",
+            "uniform_prints"
+          );
+        }
+        setSpreads(latest);
+      }
+    }
+  };
+
+  const handleMoveItem = async (
+    itemId: number,
+    targetSpreadId: number | "new",
+    targetSide: "left" | "right",
+    mode: "keep" | "shift"
+  ) => {
+    pushUndo();
+    let resolvedSpreadId: number;
+    if (targetSpreadId === "new") {
+      const created = await api.createSpread(props.album.id);
+      setSpreads(created);
+      const newest = created[created.length - 1];
+      if (!newest) return;
+      resolvedSpreadId = newest.id;
+    } else {
+      resolvedSpreadId = targetSpreadId;
+    }
+    const list = await api.moveSpreadItem(
+      props.album.id,
+      itemId,
+      resolvedSpreadId,
+      targetSide,
+      mode
+    );
+    setSpreads(list);
+    setActiveSpreadId(resolvedSpreadId);
+    setSelectedItemId(itemId);
+    const spIdx = list.findIndex((s) => s.id === resolvedSpreadId);
+    const label = spIdx >= 0 ? `Spread ${spIdx + 1} (${targetSide})` : targetSide;
+    props.onToast(
+      mode === "shift"
+        ? `Moved to ${label} & shifted other photos`
+        : `Moved to ${label}`
+    );
+  };
+
+  const handleNudgeItemPage = async (
+    item: SpreadItemRecord,
+    delta: -1 | 1,
+    mode: "keep" | "shift"
+  ) => {
+    const all = spreads();
+    const slots: Array<{ spreadId: number; side: "left" | "right" }> = [];
+    for (const sp of all) {
+      slots.push({ spreadId: sp.id, side: "left" });
+      slots.push({ spreadId: sp.id, side: "right" });
+    }
+    const curIdx = slots.findIndex(
+      (s) => s.spreadId === item.spread_id && s.side === item.side
+    );
+    if (curIdx < 0) return;
+    const nextIdx = curIdx + delta;
+    if (nextIdx < 0) return;
+    if (nextIdx >= slots.length) {
+      await handleMoveItem(item.id, "new", "left", mode);
+      return;
+    }
+    const target = slots[nextIdx];
+    await handleMoveItem(item.id, target.spreadId, target.side, mode);
+  };
+
+  // Keep Move-to-Spread target synced when selecting an item
+  createEffect(() => {
+    const it = selectedItem();
+    if (!it) return;
+    setMoveTargetSpreadId(it.spread_id);
+    setMoveTargetSide(it.side === "left" ? "right" : "left");
+  });
 
   const ensureSpreadAndPlace = async (
     photoId: number,
@@ -433,6 +622,13 @@ export function SpreadStudio(props: SpreadStudioProps) {
     }
 
     setSelectedItemId(item.id);
+    if (kind === "move" && cropMode() && item.sizing_mode !== "exact") {
+      props.onToast(
+        "This print is in Fit Short Edge (no crop) mode — switch to Exact (Crop) in the inspector to pan or zoom"
+      );
+      return;
+    }
+
     const effectiveKind =
       kind === "move" && (cropMode() || e.altKey) && item.sizing_mode === "exact"
         ? "crop"
@@ -449,6 +645,7 @@ export function SpreadStudio(props: SpreadStudioProps) {
       origH: item.height_mm,
       origCropX: item.crop_x,
       origCropY: item.crop_y,
+      origCropZoom: item.crop_zoom,
       sizingMode: item.sizing_mode,
       aspectRatio: item.aspect_ratio,
     };
@@ -488,6 +685,7 @@ export function SpreadStudio(props: SpreadStudioProps) {
           height_mm: dragState.origH,
           crop_x: dragState.origCropX,
           crop_y: dragState.origCropY,
+          crop_zoom: dragState.origCropZoom,
         });
       } else if (dragState.kind === "resize") {
         let nw = Math.max(25, Math.min(pw * 2 - dragState.origX, dragState.origW + dxMm));
@@ -510,16 +708,18 @@ export function SpreadStudio(props: SpreadStudioProps) {
           height_mm: Math.round(nh * 10) / 10,
           crop_x: dragState.origCropX,
           crop_y: dragState.origCropY,
+          crop_zoom: dragState.origCropZoom,
         });
       } else if (dragState.kind === "crop") {
-        const sensitivity = 1 / Math.max(40, dragState.origW * scale);
+        const sensX = 1 / Math.max(40, dragState.origW * scale);
+        const sensY = 1 / Math.max(40, dragState.origH * scale);
         const ncx = Math.max(
           0,
-          Math.min(1, dragState.origCropX - (ev.clientX - dragState.startClientX) * sensitivity)
+          Math.min(1, dragState.origCropX - (ev.clientX - dragState.startClientX) * sensX)
         );
         const ncy = Math.max(
           0,
-          Math.min(1, dragState.origCropY - (ev.clientY - dragState.startClientY) * sensitivity)
+          Math.min(1, dragState.origCropY - (ev.clientY - dragState.startClientY) * sensY)
         );
         setLiveGeom({
           itemId: dragState.itemId,
@@ -529,6 +729,7 @@ export function SpreadStudio(props: SpreadStudioProps) {
           height_mm: dragState.origH,
           crop_x: Math.round(ncx * 1000) / 1000,
           crop_y: Math.round(ncy * 1000) / 1000,
+          crop_zoom: dragState.origCropZoom,
         });
       }
     };
@@ -560,6 +761,35 @@ export function SpreadStudio(props: SpreadStudioProps) {
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+  };
+
+  const handleFrameWheel = (item: SpreadItemRecord, e: WheelEvent) => {
+    if (!cropMode() || item.sizing_mode !== "exact") return;
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedItemId(item.id);
+    const cur =
+      liveGeom()?.itemId === item.id ? liveGeom()!.crop_zoom : item.crop_zoom;
+    const step = e.deltaY < 0 ? 0.1 : -0.1;
+    const nextZoom = Math.round(Math.max(1.0, Math.min(3.0, cur + step)) * 100) / 100;
+    setLiveGeom({
+      itemId: item.id,
+      x_mm: item.x_mm,
+      y_mm: item.y_mm,
+      width_mm: item.width_mm,
+      height_mm: item.height_mm,
+      crop_x: liveGeom()?.itemId === item.id ? liveGeom()!.crop_x : item.crop_x,
+      crop_y: liveGeom()?.itemId === item.id ? liveGeom()!.crop_y : item.crop_y,
+      crop_zoom: nextZoom,
+    });
+    if (wheelCommitTimer) window.clearTimeout(wheelCommitTimer);
+    wheelCommitTimer = window.setTimeout(() => {
+      const g = liveGeom();
+      if (g && g.itemId === item.id) {
+        setLiveGeom(null);
+        void handleUpdateItem(item.id, { crop_zoom: g.crop_zoom });
+      }
+    }, 220);
   };
 
   // Drag & drop from album photo tray directly onto the spread canvas
@@ -770,16 +1000,124 @@ export function SpreadStudio(props: SpreadStudioProps) {
             <button
               class={`btn-secondary ${cropMode() ? "active" : ""}`}
               onClick={() => setCropMode((v) => !v)}
-              title="Toggle crop-pan mode (or hold Alt while dragging an exact frame)"
+              title="Toggle crop-pan & zoom mode (drag inside Exact frames to pan, scroll to zoom)"
             >
               <Crop size={13} />
-              <span>{cropMode() ? "Cropping" : "Crop Pan"}</span>
+              <span>{cropMode() ? "Cropping ✓" : "Crop Pan"}</span>
             </button>
 
             <div class="popover-anchor">
               <button
+                class="btn-secondary"
+                onClick={() => {
+                  setRebalanceOpen((v) => !v);
+                  setAutoMenuOpen(false);
+                }}
+                title="Redistribute all photos evenly across spreads while preserving their current order"
+              >
+                <LayoutGrid size={13} />
+                <span>Rebalance</span>
+              </button>
+
+              <Show when={rebalanceOpen()}>
+                <div
+                  class="popover-menu"
+                  style={{
+                    bottom: "auto",
+                    top: "calc(100% + 8px)",
+                    left: "auto",
+                    right: 0,
+                    width: "268px",
+                    padding: "12px",
+                    gap: "10px",
+                  }}
+                >
+                  <div style={{ "font-weight": 600, "font-size": "12px" }}>
+                    Rebalance All Spreads
+                  </div>
+                  <div style={{ "font-size": "11px", color: "var(--text-muted)" }}>
+                    Keeps your current photo order, captions, and crops while evenly redistributing photos across pages.
+                  </div>
+
+                  <div class="field">
+                    <span class="field-label">
+                      Max Photos per Page ({rebalanceMaxPerPage()})
+                    </span>
+                    <div class="comp-presets">
+                      {[1, 2, 3, 4].map((n) => (
+                        <button
+                          class={`mini-chip ${
+                            rebalanceMaxPerPage() === n ? "active" : ""
+                          }`}
+                          onClick={() => setRebalanceMaxPerPage(n)}
+                        >
+                          {n} / page
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <span class="field-label">Page Layout Style</span>
+                    <div class="comp-presets">
+                      <button
+                        class={`mini-chip ${
+                          rebalanceLayoutMode() === "uniform_prints" ? "active" : ""
+                        }`}
+                        onClick={() => setRebalanceLayoutMode("uniform_prints")}
+                      >
+                        Uniform Prints ({Math.round(props.album.default_print_short_mm / 10)}×{Math.round(props.album.default_print_long_mm / 10)} cm)
+                      </button>
+                      <button
+                        class={`mini-chip ${
+                          rebalanceLayoutMode() === "templates" ? "active" : ""
+                        }`}
+                        onClick={() => setRebalanceLayoutMode("templates")}
+                      >
+                        Fill Templates
+                      </button>
+                    </div>
+                  </div>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      "align-items": "center",
+                      gap: "6px",
+                      "font-size": "11px",
+                      color: "var(--text-secondary)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={rebalanceIncludeUnplaced()}
+                      onChange={(e) =>
+                        setRebalanceIncludeUnplaced(e.currentTarget.checked)
+                      }
+                    />
+                    <span>Include unplaced album photos at end</span>
+                  </label>
+
+                  <button
+                    class="btn-primary"
+                    style={{ width: "100%" }}
+                    onClick={() => void handleRebalance()}
+                  >
+                    <LayoutGrid size={13} />
+                    <span>Rebalance Now</span>
+                  </button>
+                </div>
+              </Show>
+            </div>
+
+            <div class="popover-anchor">
+              <button
                 class="btn-primary"
-                onClick={() => setAutoMenuOpen((v) => !v)}
+                onClick={() => {
+                  setAutoMenuOpen((v) => !v);
+                  setRebalanceOpen(false);
+                }}
               >
                 <Wand2 size={13} />
                 <span>Auto-Layout</span>
@@ -793,7 +1131,7 @@ export function SpreadStudio(props: SpreadStudioProps) {
                     top: "calc(100% + 8px)",
                     left: "auto",
                     right: 0,
-                    width: "260px",
+                    width: "268px",
                     padding: "12px",
                     gap: "10px",
                   }}
@@ -842,6 +1180,28 @@ export function SpreadStudio(props: SpreadStudioProps) {
                     </div>
                   </div>
 
+                  <div class="field">
+                    <span class="field-label">Page Layout Style</span>
+                    <div class="comp-presets">
+                      <button
+                        class={`mini-chip ${
+                          autoLayoutMode() === "uniform_prints" ? "active" : ""
+                        }`}
+                        onClick={() => setAutoLayoutMode("uniform_prints")}
+                      >
+                        Uniform Prints
+                      </button>
+                      <button
+                        class={`mini-chip ${
+                          autoLayoutMode() === "templates" ? "active" : ""
+                        }`}
+                        onClick={() => setAutoLayoutMode("templates")}
+                      >
+                        Fill Templates
+                      </button>
+                    </div>
+                  </div>
+
                   <button
                     class="btn-primary"
                     style={{ width: "100%" }}
@@ -860,11 +1220,29 @@ export function SpreadStudio(props: SpreadStudioProps) {
         <div
           ref={stageRef}
           class="studio-stage"
+          style={{ position: "relative" }}
           onClick={() => {
             setSelectedItemId(null);
             setSwapSourceId(null);
           }}
         >
+          <Show when={cropMode()}>
+            <div class="crop-mode-banner">
+              <Crop size={12} />
+              <span>
+                <strong>Crop Pan Mode</strong> — Drag inside any Exact frame to pan · Scroll wheel to zoom · Press Esc to exit
+              </span>
+              <button
+                class="mini-chip"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCropMode(false);
+                }}
+              >
+                Done
+              </button>
+            </div>
+          </Show>
           <Show
             when={activeSpread()}
             fallback={
@@ -968,6 +1346,10 @@ export function SpreadStudio(props: SpreadStudioProps) {
                       <div
                         class={`spread-frame ${isSelected() ? "selected" : ""} ${
                           isSwapSrc() ? "swap-source" : ""
+                        } ${
+                          cropMode() && item.sizing_mode === "exact"
+                            ? "crop-active"
+                            : ""
                         }`}
                         style={{
                           left: `${g().x_mm * scale()}px`,
@@ -980,9 +1362,12 @@ export function SpreadStudio(props: SpreadStudioProps) {
                               ? "crosshair"
                               : cropMode() && item.sizing_mode === "exact"
                               ? "grab"
+                              : cropMode()
+                              ? "not-allowed"
                               : "move",
                         }}
                         onPointerDown={(e) => startDrag(item, "move", e)}
+                        onWheel={(e) => handleFrameWheel(item, e)}
                         onClick={(e) => e.stopPropagation()}
                       >
                         <div class="spread-frame-clip">
@@ -1000,23 +1385,39 @@ export function SpreadStudio(props: SpreadStudioProps) {
                               }%`,
                               transform:
                                 item.sizing_mode === "exact" &&
-                                item.crop_zoom > 1.001
-                                  ? `scale(${item.crop_zoom})`
+                                g().crop_zoom > 1.001
+                                  ? `scale(${g().crop_zoom})`
                                   : undefined,
                               "transform-origin": `${g().crop_x * 100}% ${
                                 g().crop_y * 100
                               }%`,
                             }}
                           />
+                          <Show when={cropMode() && item.sizing_mode === "exact"}>
+                            <div class="crop-grid-overlay" />
+                          </Show>
                         </div>
 
-                        {/* Physical Print Dimension Badge */}
+                        {/* Physical Print Dimension / Crop Badge */}
                         <div class="frame-mm-badge">
-                          {Math.round(g().width_mm)}×{Math.round(g().height_mm)}{" "}
-                          mm
-                          {item.sizing_mode === "fit_short_edge"
-                            ? " · Fit"
-                            : ""}
+                          <Show
+                            when={cropMode()}
+                            fallback={
+                              <>
+                                {Math.round(g().width_mm)}×{Math.round(g().height_mm)}{" "}
+                                mm
+                                {item.sizing_mode === "fit_short_edge"
+                                  ? " · Fit"
+                                  : ""}
+                              </>
+                            }
+                          >
+                            {item.sizing_mode === "exact"
+                              ? `Crop ${g().crop_zoom.toFixed(2)}× · ${Math.round(
+                                  g().crop_x * 100
+                                )}%, ${Math.round(g().crop_y * 100)}%`
+                              : "Fit (no crop)"}
+                          </Show>
                         </div>
 
                         {/* Optional Caption */}
@@ -1052,53 +1453,107 @@ export function SpreadStudio(props: SpreadStudioProps) {
         {/* Bottom Spread Filmstrip */}
         <div class="studio-filmstrip">
           <For each={spreads()}>
-            {(sp, idx) => (
-              <div
-                class={`filmstrip-card ${
-                  activeSpread()?.id === sp.id ? "active" : ""
-                }`}
-                onClick={() => {
-                  setActiveSpreadId(sp.id);
-                  setSelectedItemId(null);
-                  setSwapSourceId(null);
-                }}
-              >
+            {(sp, idx) => {
+              const dropSide = () => {
+                const dt = filmstripDropTarget();
+                return dt && dt.spreadId === sp.id ? dt.side : null;
+              };
+              return (
                 <div
-                  class="filmstrip-mini-book"
-                  style={{ background: sp.background_color }}
+                  class={`filmstrip-card ${
+                    activeSpread()?.id === sp.id ? "active" : ""
+                  } ${dropSide() ? `drop-${dropSide()}` : ""}`}
+                  onClick={() => {
+                    setActiveSpreadId(sp.id);
+                    setSelectedItemId(null);
+                    setSwapSourceId(null);
+                  }}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const side: "left" | "right" =
+                      e.clientX - rect.left >= rect.width / 2 ? "right" : "left";
+                    setFilmstripDropTarget({ spreadId: sp.id, side });
+                  }}
+                  onDragLeave={() => {
+                    if (filmstripDropTarget()?.spreadId === sp.id) {
+                      setFilmstripDropTarget(null);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const side: "left" | "right" =
+                      e.clientX - rect.left >= rect.width / 2 ? "right" : "left";
+                    setFilmstripDropTarget(null);
+                    const rawItem = e.dataTransfer?.getData("text/pho-item-id");
+                    if (rawItem) {
+                      const iid = Number(rawItem);
+                      if (Number.isFinite(iid)) {
+                        const mode = e.shiftKey ? "shift" : "keep";
+                        void handleMoveItem(iid, sp.id, side, mode);
+                      }
+                      return;
+                    }
+                    const rawPhoto = e.dataTransfer?.getData("text/pho-photo-id");
+                    if (rawPhoto) {
+                      const pid = Number(rawPhoto);
+                      if (Number.isFinite(pid)) {
+                        const existing = placementMap().get(pid);
+                        if (existing) {
+                          const mode = e.shiftKey ? "shift" : "keep";
+                          void handleMoveItem(existing.itemId, sp.id, side, mode);
+                        } else {
+                          pushUndo();
+                          void api
+                            .placePhotoOnSpread(props.album.id, sp.id, pid, side)
+                            .then((list) => {
+                              setSpreads(list);
+                              setActiveSpreadId(sp.id);
+                            });
+                        }
+                      }
+                    }
+                  }}
+                  title="Click to open · Drop a photo on Left/Right half to move (hold Shift to shift other photos)"
                 >
-                  <div class="filmstrip-mini-spine" />
-                  <For each={sp.items}>
-                    {(it) => (
-                      <div
-                        class="filmstrip-mini-photo"
-                        style={{
-                          left: `${(it.x_mm / spreadWidthMm()) * 100}%`,
-                          top: `${(it.y_mm / spreadHeightMm()) * 100}%`,
-                          width: `${(it.width_mm / spreadWidthMm()) * 100}%`,
-                          height: `${(it.height_mm / spreadHeightMm()) * 100}%`,
-                          background: it.dominant_hex,
-                        }}
-                      />
-                    )}
-                  </For>
-                </div>
-                <div class="filmstrip-meta">
-                  <span>Spread {idx() + 1}</span>
-                  <button
-                    class="icon-btn danger"
-                    style={{ width: "18px", height: "18px" }}
-                    title="Delete spread"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void handleDeleteSpread(sp.id);
-                    }}
+                  <div
+                    class="filmstrip-mini-book"
+                    style={{ background: sp.background_color }}
                   >
-                    <Trash2 size={10} />
-                  </button>
+                    <div class="filmstrip-mini-spine" />
+                    <For each={sp.items}>
+                      {(it) => (
+                        <div
+                          class="filmstrip-mini-photo"
+                          style={{
+                            left: `${(it.x_mm / spreadWidthMm()) * 100}%`,
+                            top: `${(it.y_mm / spreadHeightMm()) * 100}%`,
+                            width: `${(it.width_mm / spreadWidthMm()) * 100}%`,
+                            height: `${(it.height_mm / spreadHeightMm()) * 100}%`,
+                            background: it.dominant_hex,
+                          }}
+                        />
+                      )}
+                    </For>
+                  </div>
+                  <div class="filmstrip-meta">
+                    <span>Spread {idx() + 1}</span>
+                    <button
+                      class="icon-btn danger"
+                      style={{ width: "18px", height: "18px" }}
+                      title="Delete spread"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteSpread(sp.id);
+                      }}
+                    >
+                      <Trash2 size={10} />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            }}
           </For>
 
           <button
@@ -1156,6 +1611,128 @@ export function SpreadStudio(props: SpreadStudioProps) {
                     )}
                   </For>
                 </div>
+              </div>
+
+              {/* Uniform Print Size Defaults */}
+              <div class="inspector-section">
+                <div class="inspector-title">Print Size (Uniform Prints)</div>
+                <div class="comp-presets">
+                  <For each={PRINT_SIZE_PRESETS}>
+                    {(p) => (
+                      <button
+                        class={`mini-chip ${
+                          Math.round(props.album.default_print_short_mm) === p.short &&
+                          (props.album.default_sizing_mode === "fit_short_edge" ||
+                            Math.round(props.album.default_print_long_mm) === p.long)
+                            ? "active"
+                            : ""
+                        }`}
+                        onClick={() =>
+                          void handleUpdateAlbumPrintDefaults(
+                            {
+                              default_print_short_mm: p.short,
+                              default_print_long_mm: p.long,
+                            },
+                            true
+                          )
+                        }
+                      >
+                        {p.label}
+                      </button>
+                    )}
+                  </For>
+                </div>
+
+                <div class="segmented" style={{ width: "100%" }}>
+                  <button
+                    class={`segmented-btn ${
+                      props.album.default_sizing_mode !== "fit_short_edge"
+                        ? "active"
+                        : ""
+                    }`}
+                    style={{ flex: 1, "justify-content": "center" }}
+                    onClick={() =>
+                      void handleUpdateAlbumPrintDefaults(
+                        { default_sizing_mode: "exact" },
+                        true
+                      )
+                    }
+                    title="Every print uses the exact same aspect ratio (Short × Long mm)"
+                  >
+                    Same Ratio
+                  </button>
+                  <button
+                    class={`segmented-btn ${
+                      props.album.default_sizing_mode === "fit_short_edge"
+                        ? "active"
+                        : ""
+                    }`}
+                    style={{ flex: 1, "justify-content": "center" }}
+                    onClick={() =>
+                      void handleUpdateAlbumPrintDefaults(
+                        { default_sizing_mode: "fit_short_edge" },
+                        true
+                      )
+                    }
+                    title="Keep each photo's original aspect ratio with a fixed short side"
+                  >
+                    Original Ratio
+                  </button>
+                </div>
+
+                <div class="field-row">
+                  <div class="field">
+                    <span class="meta-k" style={{ "font-size": "10px" }}>
+                      Short Side (mm)
+                    </span>
+                    <input
+                      type="number"
+                      class="inline-input"
+                      min={20}
+                      max={400}
+                      step={5}
+                      value={Math.round(props.album.default_print_short_mm)}
+                      onChange={(e) => {
+                        const v = Math.max(20, Number(e.currentTarget.value) || 90);
+                        void handleUpdateAlbumPrintDefaults(
+                          { default_print_short_mm: v },
+                          true
+                        );
+                      }}
+                    />
+                  </div>
+                  <Show when={props.album.default_sizing_mode !== "fit_short_edge"}>
+                    <div class="field">
+                      <span class="meta-k" style={{ "font-size": "10px" }}>
+                        Long Side (mm)
+                      </span>
+                      <input
+                        type="number"
+                        class="inline-input"
+                        min={20}
+                        max={600}
+                        step={5}
+                        value={Math.round(props.album.default_print_long_mm)}
+                        onChange={(e) => {
+                          const v = Math.max(20, Number(e.currentTarget.value) || 130);
+                          void handleUpdateAlbumPrintDefaults(
+                            { default_print_long_mm: v },
+                            true
+                          );
+                        }}
+                      />
+                    </div>
+                  </Show>
+                </div>
+
+                <button
+                  class="btn-secondary"
+                  style={{ width: "100%" }}
+                  onClick={() => void handleApplyUniformAllSpreads()}
+                  title="Apply uniform print size & layout to every page in the album"
+                >
+                  Apply Prints to All Spreads
+                </button>
               </div>
 
               {/* Left & Right Page Layout Presets */}
@@ -1405,6 +1982,110 @@ export function SpreadStudio(props: SpreadStudioProps) {
                         </button>
                       </div>
                     </Show>
+
+                    {/* Move to Another Spread / Page */}
+                    <div class="comp-group">
+                      <div class="comp-label">
+                        <span>Move to Spread / Page</span>
+                        <span style={{ "font-size": "10px", color: "var(--text-muted)" }}>
+                          on {item().side}
+                        </span>
+                      </div>
+
+                      <div class="field-row">
+                        <select
+                          class="inline-input"
+                          style={{ flex: 1 }}
+                          value={String(moveTargetSpreadId())}
+                          onChange={(e) => {
+                            const val = e.currentTarget.value;
+                            setMoveTargetSpreadId(val === "new" ? "new" : Number(val));
+                          }}
+                        >
+                          <For each={spreads()}>
+                            {(s, i) => (
+                              <option value={String(s.id)}>
+                                Spread {i() + 1}
+                                {s.id === item().spread_id ? " (current)" : ""}
+                              </option>
+                            )}
+                          </For>
+                          <option value="new">+ New Spread</option>
+                        </select>
+                        <div class="segmented">
+                          <button
+                            class={`segmented-btn ${
+                              moveTargetSide() === "left" ? "active" : ""
+                            }`}
+                            onClick={() => setMoveTargetSide("left")}
+                          >
+                            L
+                          </button>
+                          <button
+                            class={`segmented-btn ${
+                              moveTargetSide() === "right" ? "active" : ""
+                            }`}
+                            onClick={() => setMoveTargetSide("right")}
+                          >
+                            R
+                          </button>
+                        </div>
+                      </div>
+
+                      <div class="field-row">
+                        <button
+                          class="btn-secondary"
+                          style={{ flex: 1, "font-size": "11px" }}
+                          onClick={() =>
+                            void handleMoveItem(
+                              item().id,
+                              moveTargetSpreadId(),
+                              moveTargetSide(),
+                              "keep"
+                            )
+                          }
+                          title="Move photo to target page and keep all other photos where they are"
+                        >
+                          Keep Others
+                        </button>
+                        <button
+                          class="btn-secondary"
+                          style={{ flex: 1, "font-size": "11px" }}
+                          onClick={() =>
+                            void handleMoveItem(
+                              item().id,
+                              moveTargetSpreadId(),
+                              moveTargetSide(),
+                              "shift"
+                            )
+                          }
+                          title="Insert photo on target page and shift/ripple other photos across pages"
+                        >
+                          Shift Others
+                        </button>
+                      </div>
+
+                      <div class="field-row">
+                        <button
+                          class="mini-chip"
+                          style={{ flex: 1, "justify-content": "center" }}
+                          onClick={() => void handleNudgeItemPage(item(), -1, "keep")}
+                          title="Move to previous page (keep others)"
+                        >
+                          <ArrowLeft size={11} />
+                          <span>Prev Page</span>
+                        </button>
+                        <button
+                          class="mini-chip"
+                          style={{ flex: 1, "justify-content": "center" }}
+                          onClick={() => void handleNudgeItemPage(item(), 1, "keep")}
+                          title="Move to next page (keep others)"
+                        >
+                          <span>Next Page</span>
+                          <ArrowRight size={11} />
+                        </button>
+                      </div>
+                    </div>
 
                     {/* Optional Caption */}
                     <div class="field">

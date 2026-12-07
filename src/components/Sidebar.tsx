@@ -3,6 +3,7 @@ import {
   BookOpen,
   Calendar,
   Database,
+  Download,
   EyeOff,
   FolderPlus,
   Folder,
@@ -31,6 +32,8 @@ interface SidebarProps {
   isRemote?: boolean;
   onSwitchLibrary: (id: string) => void;
   onOpenNewLibrary: () => void;
+  onExportDatabase: () => void;
+  onExportAllAlbums: () => void;
   onAddFolder: () => void;
   onRescanFolder: (folderId: number) => void;
   onRemoveFolder: (folderId: number) => void;
@@ -106,6 +109,13 @@ export function Sidebar(props: SidebarProps) {
           </For>
         </select>
         <Show when={!props.isRemote}>
+          <button
+            class="icon-btn"
+            onClick={props.onExportDatabase}
+            title="Export active library database backup (.db)"
+          >
+            <Download size={14} />
+          </button>
           <button
             class="icon-btn"
             onClick={props.onOpenNewLibrary}
@@ -197,13 +207,26 @@ export function Sidebar(props: SidebarProps) {
         <div class="sidebar-section">
           <div class="section-header">
             <span>Albums</span>
-            <button
-              class="icon-btn"
-              onClick={props.onOpenNewAlbum}
-              title="Create new album"
-            >
-              <Plus size={14} />
-            </button>
+            <div style={{ display: "flex", "align-items": "center", gap: "2px" }}>
+              <Show
+                when={!props.isRemote && (props.summary?.albums.length ?? 0) > 0}
+              >
+                <button
+                  class="icon-btn"
+                  onClick={props.onExportAllAlbums}
+                  title="Export all albums for print (each in its own subfolder)"
+                >
+                  <Download size={13} />
+                </button>
+              </Show>
+              <button
+                class="icon-btn"
+                onClick={props.onOpenNewAlbum}
+                title="Create new album"
+              >
+                <Plus size={14} />
+              </button>
+            </div>
           </div>
           <Show
             when={(props.summary?.albums.length ?? 0) > 0}

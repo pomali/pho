@@ -1,5 +1,8 @@
 import type {
+  AlbumExportSummary,
   AlbumRecord,
+  BatchExportOptions,
+  BatchExportResult,
   ExportOptions,
   ExportProgress,
   ExportResult,
@@ -17,6 +20,32 @@ function sanitizeName(name: string): string {
     .replace(/[^a-zA-Z0-9._-]/g, "_")
     .replace(/^_+|_+$/g, "");
   return out || "album";
+}
+
+function sanitizeFolderName(name: string): string {
+  const cleaned = name
+    .replace(/[/\\:*?"<>|\x00-\x1f]/g, "_")
+    .trim()
+    .replace(/^\.+|\.+$/g, "")
+    .trim();
+  return cleaned || "Album";
+}
+
+function uniqueFolderName(name: string, usedLower: Set<string>): string {
+  const base = sanitizeFolderName(name);
+  if (!usedLower.has(base.toLowerCase())) {
+    usedLower.add(base.toLowerCase());
+    return base;
+  }
+  let n = 2;
+  while (true) {
+    const candidate = `${base} (${n})`;
+    if (!usedLower.has(candidate.toLowerCase())) {
+      usedLower.add(candidate.toLowerCase());
+      return candidate;
+    }
+    n++;
+  }
 }
 
 function stripExt(fileName: string): string {
@@ -570,5 +599,191 @@ export async function runWebExport(
     manifest_path: exportRoot
       ? `${targetDirHandle!.name}/${albumSlug}_print_export/print_manifest.txt`
       : "print_manifest.txt",
+  };
+}
+
+export async function runWebExportAllAlbums(
+  entries: Array<{ album: AlbumRecord; spreads: SpreadRecord[] }>,
+  resolveFile: (photoId: number) => Promise<File | null>,
+  options: BatchExportOptions,
+  targetDirHandle: FileSystemDirectoryHandle | null
+): Promise<BatchExportResult> {
+  const emit = (p: ExportProgress) => emitWebEvent("export-progress", p);
+  const dpi = clamp(options.dpi || 300, 72, 600);
+  const quality = clamp(options.jpeg_quality || 92, 60, 100);
+
+  const ready: Array<{
+    album: AlbumRecord;
+    spreads: SpreadRecord[];
+    allItems: Array<{ spreadIdx: number; item: SpreadItemRecord }>;
+  }> = [];
+  const skippedAlbums: string[] = [];
+
+  for (const { album, spreads } of entries) {
+    const allItems: Array<{ spreadIdx: number; item: SpreadItemRecord }> = [];
+    spreads.forEach((sp, sIdx) => {
+      sp.items.forEach((it) => allItems.push({ spreadIdx: sIdx, item: it }));
+    });
+    if (allItems.length === 0) {
+      skippedAlbums.push(album.name);
+    } else {
+      ready.push({ album, spreads, allItems });
+    }
+  }
+
+  if (ready.length === 0) {
+    throw new Error("No albums have placed photos on spreads yet.");
+  }
+
+  const totalSteps = ready.reduce(
+    (sum, r) => sum + r.allItems.length + (options.export_pdf ? 1 : 0),
+    0
+  );
+  let step = 0;
+
+  emit({
+    current: 0,
+    total: Math.max(1, totalSteps),
+    stage: "preparing",
+    message: `Preparing batch export of ${ready.length} albums...`,
+  });
+
+  const usedFolders = new Set<string>();
+  const zipEntries: Array<{ name: string; data: Uint8Array }> = [];
+  const albumsExported: AlbumExportSummary[] = [];
+  let totalJpegsWritten = 0;
+
+  for (let aIdx = 0; aIdx < ready.length; aIdx++) {
+    const { album, spreads, allItems } = ready[aIdx];
+    const folderName = uniqueFolderName(album.name, usedFolders);
+    const albumSlug = sanitizeName(album.name);
+    const prefix = `[${aIdx + 1}/${ready.length} · ${album.name}] `;
+
+    const albumDir = targetDirHandle
+      ? await targetDirHandle.getDirectoryHandle(folderName, { create: true })
+      : null;
+
+    const rendered = new Map<
+      number,
+      { bytes: Uint8Array; width: number; height: number }
+    >();
+    const manifestLines: string[] = [
+      `Pho Print Manifest — ${album.name}`,
+      `Page size: ${album.page_width_mm.toFixed(0)}x${album.page_height_mm.toFixed(0)} mm (margin ${album.margin_mm.toFixed(0)} mm, gutter ${album.gutter_mm.toFixed(0)} mm)`,
+      `Target DPI: ${dpi} | JPEG Quality: ${quality}`,
+      "================================================================",
+      "",
+    ];
+
+    let jpegsWritten = 0;
+
+    for (let idx = 0; idx < allItems.length; idx++) {
+      const { spreadIdx, item } = allItems[idx];
+      step++;
+      emit({
+        current: step,
+        total: Math.max(1, totalSteps),
+        stage: "rendering",
+        message: `${prefix}Rendering ${item.file_name} (${item.width_mm.toFixed(0)}×${item.height_mm.toFixed(0)} mm)`,
+      });
+
+      const file = await resolveFile(item.photo_id);
+      if (!file) {
+        throw new Error(
+          `Original file for "${item.file_name}" is unavailable. Click Rescan/Reconnect on its folder first.`
+        );
+      }
+
+      const res = await renderPrintPhotoJpeg(file, item, dpi, quality);
+      if (options.export_pdf) {
+        rendered.set(item.id, res);
+      }
+
+      const sizeTag = `${Math.round(item.width_mm)}x${Math.round(item.height_mm)}mm`;
+      const modeTag = item.sizing_mode === "fit_short_edge" ? "fit" : "exact";
+      const outName = `S${String(spreadIdx + 1).padStart(2, "0")}_${item.side}_${String(idx + 1).padStart(3, "0")}_${sanitizeName(stripExt(item.file_name))}_${sizeTag}.jpg`;
+      const relPath = options.group_jpegs_by_size
+        ? `prints/${sizeTag}/${outName}`
+        : `prints/${outName}`;
+
+      if (options.export_jpegs) {
+        if (albumDir) {
+          await writeFileToDir(albumDir, relPath, res.bytes);
+        } else {
+          zipEntries.push({ name: `${folderName}/${relPath}`, data: res.bytes });
+        }
+        jpegsWritten++;
+      }
+
+      manifestLines.push(
+        `Spread ${String(spreadIdx + 1).padStart(2, "0")} (${item.side.padEnd(5)}) | ${item.width_mm.toFixed(1)}x${item.height_mm.toFixed(1)} mm [${modeTag}] | ${res.width}x${res.height} px | ${item.file_name}`
+      );
+    }
+
+    const manifestText = manifestLines.join("\n") + "\n";
+    if (albumDir) {
+      await writeFileToDir(albumDir, "print_manifest.txt", manifestText);
+    } else {
+      zipEntries.push({
+        name: `${folderName}/print_manifest.txt`,
+        data: new TextEncoder().encode(manifestText),
+      });
+    }
+
+    let pdfPath: string | null = null;
+    if (options.export_pdf) {
+      step++;
+      emit({
+        current: step,
+        total: Math.max(1, totalSteps),
+        stage: "pdf",
+        message: `${prefix}Generating true-scale PDF...`,
+      });
+      const pdfBytes = buildAlbumPdf(album, spreads, rendered, options.pdf_mode);
+      const pdfName = `${albumSlug}_${options.pdf_mode === "guide" ? "gluing_guide" : "print_spreads"}.pdf`;
+      if (albumDir) {
+        await writeFileToDir(albumDir, pdfName, pdfBytes);
+        pdfPath = `${targetDirHandle!.name}/${folderName}/${pdfName}`;
+      } else {
+        zipEntries.push({ name: `${folderName}/${pdfName}`, data: pdfBytes });
+        pdfPath = `${folderName}/${pdfName}`;
+      }
+    }
+
+    totalJpegsWritten += jpegsWritten;
+    albumsExported.push({
+      album_id: album.id,
+      album_name: album.name,
+      output_dir: albumDir
+        ? `${targetDirHandle!.name}/${folderName}`
+        : `${folderName}/`,
+      jpegs_written: jpegsWritten,
+      pdf_path: pdfPath,
+      manifest_path: albumDir
+        ? `${targetDirHandle!.name}/${folderName}/print_manifest.txt`
+        : `${folderName}/print_manifest.txt`,
+    });
+  }
+
+  if (!targetDirHandle && zipEntries.length > 0) {
+    const zipBytes = buildStoredZip(zipEntries);
+    triggerDownload(
+      new Blob([zipBytes.buffer as ArrayBuffer], { type: "application/zip" }),
+      "pho_all_albums_export.zip"
+    );
+  }
+
+  emit({
+    current: Math.max(1, totalSteps),
+    total: Math.max(1, totalSteps),
+    stage: "done",
+    message: "Batch export complete",
+  });
+
+  return {
+    output_dir: targetDirHandle ? targetDirHandle.name : "Browser Downloads (pho_all_albums_export.zip)",
+    total_jpegs_written: totalJpegsWritten,
+    albums_exported: albumsExported,
+    skipped_albums: skippedAlbums,
   };
 }
