@@ -1176,6 +1176,7 @@ button:disabled {
 .studio-tray {
   width: 224px;
   min-width: 224px;
+  min-height: 0;
   background: var(--bg-sidebar);
   border-right: 1px solid var(--border);
   display: flex;
@@ -1184,6 +1185,7 @@ button:disabled {
 }
 
 .studio-tray-header {
+  flex-shrink: 0;
   padding: 10px 12px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
@@ -1193,17 +1195,20 @@ button:disabled {
 
 .studio-tray-grid {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 8px;
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-auto-rows: max-content;
   gap: 8px;
   align-content: start;
 }
 
 .tray-thumb {
   position: relative;
-  aspect-ratio: 1 / 1;
+  width: 100%;
+  height: 96px;
   border-radius: var(--radius-sm);
   overflow: hidden;
   background: var(--bg-surface);

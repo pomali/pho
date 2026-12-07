@@ -84,7 +84,7 @@ let libraryList: LibraryList = {
   libraries: [{ id: "default", name: "Default Library" }],
 };
 let state: WebLibraryData = emptyLibraryData();
-let initialized = false;
+let initPromise: Promise<void> | null = null;
 
 function nextId(): number {
   return state.nextId++;
@@ -94,32 +94,36 @@ function nowSec(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-async function ensureInit(): Promise<void> {
-  if (initialized) return;
-  initialized = true;
+function ensureInit(): Promise<void> {
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    const savedMeta = await idbGet<LibraryList>("meta", "libraries");
+    if (savedMeta && savedMeta.libraries.length > 0) {
+      libraryList = savedMeta;
+      activeLibraryId = savedMeta.active || savedMeta.libraries[0].id;
+    } else {
+      await idbPut("meta", "libraries", libraryList);
+    }
 
-  const savedMeta = await idbGet<LibraryList>("meta", "libraries");
-  if (savedMeta && savedMeta.libraries.length > 0) {
-    libraryList = savedMeta;
-    activeLibraryId = savedMeta.active || savedMeta.libraries[0].id;
-  } else {
-    await idbPut("meta", "libraries", libraryList);
-  }
+    const savedLib = await idbGet<WebLibraryData>("libraries", activeLibraryId);
+    state = savedLib ? { ...emptyLibraryData(), ...savedLib } : emptyLibraryData();
 
-  const savedLib = await idbGet<WebLibraryData>("libraries", activeLibraryId);
-  state = savedLib ? { ...emptyLibraryData(), ...savedLib } : emptyLibraryData();
+    // Rehydrate saved directory handles for this library
+    for (const folder of state.folders) {
+      const key = `${activeLibraryId}:${folder.id}`;
+      const handle = await idbGet<FileSystemDirectoryHandle>("handles", key);
+      if (handle) folderHandles.set(key, handle);
+    }
 
-  // Rehydrate saved directory handles for this library
-  for (const folder of state.folders) {
-    const key = `${activeLibraryId}:${folder.id}`;
-    const handle = await idbGet<FileSystemDirectoryHandle>("handles", key);
-    if (handle) folderHandles.set(key, handle);
-  }
-
-  registerWebMediaResolvers(
-    (photoId) => resolvePhotoFile(photoId),
-    (photoId) => state.photos.find((p) => p.id === photoId)?.thumb_key ?? null
-  );
+    registerWebMediaResolvers(
+      (photoId) => resolvePhotoFile(photoId),
+      (photoId) => state.photos.find((p) => p.id === photoId)?.thumb_key ?? null
+    );
+  })().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
+  return initPromise;
 }
 
 async function persist(): Promise<void> {

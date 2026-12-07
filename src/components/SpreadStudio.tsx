@@ -234,16 +234,44 @@ export function SpreadStudio(props: SpreadStudioProps) {
     void loadSpreads(id, targetSpread);
   });
 
+  const stepSpread = (delta: -1 | 1) => {
+    const list = spreads();
+    if (list.length <= 1) return;
+    const curId = activeSpread()?.id;
+    const curIdx = list.findIndex((s) => s.id === curId);
+    const nextIdx = Math.max(
+      0,
+      Math.min(list.length - 1, (curIdx < 0 ? 0 : curIdx) + delta)
+    );
+    const next = list[nextIdx];
+    if (next && next.id !== curId) {
+      setActiveSpreadId(next.id);
+      setSelectedItemId(null);
+      setSwapSourceId(null);
+      queueMicrotask(() => {
+        document
+          .querySelector(`.filmstrip-card[data-spread-id="${next.id}"]`)
+          ?.scrollIntoView({
+            behavior: "smooth",
+            block: "nearest",
+            inline: "nearest",
+          });
+      });
+    }
+  };
+
   onMount(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
         target?.tagName === "INPUT" ||
         target?.tagName === "TEXTAREA" ||
-        target?.tagName === "SELECT"
+        target?.tagName === "SELECT" ||
+        target?.isContentEditable
       ) {
         return;
       }
+      if (document.querySelector(".modal-backdrop")) return;
       if (e.key === "Escape") {
         if (cropMode()) {
           setCropMode(false);
@@ -251,6 +279,18 @@ export function SpreadStudio(props: SpreadStudioProps) {
         }
         if (swapSourceId() !== null) {
           setSwapSourceId(null);
+          return;
+        }
+      }
+      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.key === "ArrowLeft" || e.key === "PageUp") {
+          e.preventDefault();
+          stepSpread(-1);
+          return;
+        }
+        if (e.key === "ArrowRight" || e.key === "PageDown") {
+          e.preventDefault();
+          stepSpread(1);
           return;
         }
       }
@@ -1460,6 +1500,7 @@ export function SpreadStudio(props: SpreadStudioProps) {
               };
               return (
                 <div
+                  data-spread-id={sp.id}
                   class={`filmstrip-card ${
                     activeSpread()?.id === sp.id ? "active" : ""
                   } ${dropSide() ? `drop-${dropSide()}` : ""}`}

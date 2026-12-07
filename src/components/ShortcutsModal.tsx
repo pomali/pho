@@ -43,6 +43,7 @@ const SHORTCUT_GROUPS = [
   {
     title: "Spread Studio",
     items: [
+      { keys: ["←", "→"], desc: "Previous / Next spread (also PageUp / PageDown)" },
       { keys: ["⌘", "Z"], desc: "Undo last layout change" },
       { keys: ["⇧", "⌘", "Z"], desc: "Redo layout change" },
       { keys: ["Drag"], desc: "Move photo frame (snaps to margins & center)" },
