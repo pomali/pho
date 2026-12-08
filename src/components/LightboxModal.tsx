@@ -12,11 +12,13 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  Printer,
   Sparkles,
   X,
 } from "lucide-solid";
 import * as api from "../api";
 import { embeddingVersion, hasEmbedding } from "../ml/semanticEngine";
+import { evaluatePrintQuality } from "../utils/printQuality";
 import {
   formatBytes,
   formatDateTime,
@@ -490,13 +492,61 @@ export function LightboxModal(props: LightboxModalProps) {
 
               {/* EXIF & File Metadata */}
               <div class="inspector-section">
-                <div class="inspector-title">Capture & File</div>
+                <div class="inspector-title">Capture &amp; File</div>
+                {(() => {
+                  const pq = evaluatePrintQuality(p().width, p().height);
+                  return (
+                    <div
+                      class="print-quality-card"
+                      style={{
+                        background: pq.bgColor,
+                        "border-color": pq.borderColor,
+                      }}
+                    >
+                      <div class="print-quality-head">
+                        <span
+                          class="print-quality-label"
+                          style={{ color: pq.color }}
+                        >
+                          <Printer size={12} />
+                          <span>{pq.label}</span>
+                        </span>
+                        <span class="print-quality-mp">{pq.megapixelsLabel}</span>
+                      </div>
+                      <div class="print-quality-summary">{pq.summary}</div>
+                      <div class="print-size-strip">
+                        <For each={pq.sizeVerdicts}>
+                          {(sv) => (
+                            <span
+                              class={`print-size-chip ${sv.status}`}
+                              title={`${sv.label} cm print: ~${sv.dpi} DPI (${
+                                sv.status === "great"
+                                  ? "Crisp"
+                                  : sv.status === "ok"
+                                    ? "Acceptable"
+                                    : "Soft / pixelated"
+                              })`}
+                            >
+                              {sv.label}
+                            </span>
+                          )}
+                        </For>
+                      </div>
+                    </div>
+                  );
+                })()}
                 <div class="meta-grid">
                   <span class="meta-k">Captured</span>
                   <span class="meta-v">{formatDateTime(p().taken_at)}</span>
                   <span class="meta-k">Dimensions</span>
                   <span class="meta-v">
-                    {p().width} × {p().height} ({p().orientation})
+                    {p().width} × {p().height} ·{" "}
+                    {evaluatePrintQuality(p().width, p().height).megapixelsLabel}{" "}
+                    ({p().orientation})
+                  </span>
+                  <span class="meta-k">Max Print (300 DPI)</span>
+                  <span class="meta-v">
+                    {evaluatePrintQuality(p().width, p().height).maxPrint300Label}
                   </span>
                   <span class="meta-k">Format / Size</span>
                   <span class="meta-v">

@@ -4,6 +4,7 @@ import {
   Grid2x2,
   Layers,
   LayoutGrid,
+  Printer,
   RectangleHorizontal,
   RectangleVertical,
   Search,
@@ -14,6 +15,10 @@ import {
   X,
 } from "lucide-solid";
 import { COLOR_FAMILIES, type LibrarySummary, type PhotoFilter } from "../types";
+import {
+  PRINT_QUALITY_FILTER_OPTIONS,
+  printQualityFilterLabel,
+} from "../utils/printQuality";
 import {
   aiBackend,
   aiDownloadPct,
@@ -82,6 +87,7 @@ export function FilterBar(props: FilterBarProps) {
   const hasAnyFacet = () =>
     Boolean(props.filter.orientation) ||
     Boolean(props.filter.color_family) ||
+    Boolean(props.filter.print_quality) ||
     Boolean(props.filter.search?.trim()) ||
     Boolean(props.filter.tag_ids?.length) ||
     Boolean(props.similarLabel) ||
@@ -264,6 +270,28 @@ export function FilterBar(props: FilterBarProps) {
           <span>Crisp Only</span>
         </button>
 
+        {/* Print Resolution Filter */}
+        <div
+          class={`print-filter-wrap ${props.filter.print_quality ? "active" : ""}`}
+          title="Filter by source photo print resolution"
+        >
+          <Printer size={13} class="print-filter-icon" />
+          <select
+            class="print-filter-select"
+            aria-label="Filter by print resolution"
+            value={props.filter.print_quality ?? ""}
+            onChange={(e) =>
+              props.onUpdateFilter({
+                print_quality: e.currentTarget.value || undefined,
+              })
+            }
+          >
+            <For each={PRINT_QUALITY_FILTER_OPTIONS}>
+              {(opt) => <option value={opt.value}>{opt.label}</option>}
+            </For>
+          </select>
+        </div>
+
         {/* Composition & Tone Drawer Toggle */}
         <button
           class={`btn-secondary ${
@@ -309,6 +337,8 @@ export function FilterBar(props: FilterBarProps) {
           >
             <option value="date_desc">Newest first</option>
             <option value="date_asc">Oldest first</option>
+            <option value="resolution_desc">Highest resolution</option>
+            <option value="resolution_asc">Lowest resolution</option>
             <option value="sharpness_desc">Sharpest first</option>
             <option value="warmth_desc">Warmest first</option>
             <option value="warmth_asc">Coolest first</option>
@@ -653,6 +683,18 @@ export function FilterBar(props: FilterBarProps) {
               }
               <button
                 onClick={() => props.onUpdateFilter({ color_family: undefined })}
+              >
+                <X size={11} />
+              </button>
+            </span>
+          </Show>
+          <Show when={props.filter.print_quality}>
+            <span class="active-chip">
+              Print: {printQualityFilterLabel(props.filter.print_quality)}
+              <button
+                onClick={() =>
+                  props.onUpdateFilter({ print_quality: undefined })
+                }
               >
                 <X size={11} />
               </button>

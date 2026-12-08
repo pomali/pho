@@ -17,6 +17,8 @@ pub struct ExportOptions {
     pub album_id: i64,
     pub output_dir: String,
     pub export_jpegs: bool,
+    #[serde(default)]
+    pub copy_originals: bool,
     pub group_jpegs_by_size: bool,
     pub export_pdf: bool,
     pub pdf_mode: String, // "guide" | "print"
@@ -28,6 +30,8 @@ pub struct ExportOptions {
 pub struct BatchExportOptions {
     pub output_dir: String,
     pub export_jpegs: bool,
+    #[serde(default)]
+    pub copy_originals: bool,
     pub group_jpegs_by_size: bool,
     pub export_pdf: bool,
     pub pdf_mode: String, // "guide" | "print"
@@ -197,6 +201,7 @@ fn unique_folder_name(name: &str, used_lower: &mut HashSet<String>) -> String {
 
 struct CoreExportSettings<'a> {
     export_jpegs: bool,
+    copy_originals: bool,
     group_jpegs_by_size: bool,
     export_pdf: bool,
     pdf_mode: &'a str,
@@ -248,13 +253,18 @@ where
     };
 
     let mut jpegs_written = 0usize;
+    let mode_line = if settings.copy_originals {
+        "Photo Export Mode: Original source files (byte-for-byte copy, no re-encoding)".to_string()
+    } else {
+        format!("Export DPI: {} | JPEG Quality: {}%", dpi, quality)
+    };
     let mut manifest_lines = vec![
         format!("Album: {}", album.name),
         format!(
             "Page Size: {} x {} mm (Margin: {} mm, Gutter: {} mm)",
             album.page_width_mm, album.page_height_mm, album.margin_mm, album.gutter_mm
         ),
-        format!("Export DPI: {}", dpi),
+        mode_line,
         String::new(),
     ];
 
@@ -277,18 +287,21 @@ where
 
         for (idx, item) in sp.items.iter().enumerate() {
             *step += 1;
+            let action_verb = if settings.copy_originals && !settings.export_pdf {
+                "Copying"
+            } else {
+                "Processing"
+            };
             emit(
                 *step,
                 "jpegs",
-                &format!("{}Processing Spread {} · {}", label_prefix, sp_num, item.file_name),
+                &format!("{} Spread {} · {}", format!("{}{}", label_prefix, action_verb), sp_num, item.file_name),
             );
 
             let Some(orig_path_str) = photo_paths.get(&item.photo_id) else {
                 continue;
             };
-            let orig = decode_original_full_res(Path::new(orig_path_str))?;
-            let rendered = render_print_photo(&orig, item, dpi);
-            let (rw, rh) = rendered.dimensions();
+            let orig_path = Path::new(orig_path_str);
 
             let w_mm = item.width_mm.round() as i32;
             let h_mm = item.height_mm.round() as i32;
@@ -303,42 +316,86 @@ where
                 .file_stem()
                 .map(|s| sanitize_filename(&s.to_string_lossy()))
                 .unwrap_or_else(|| format!("photo_{}", item.photo_id));
+
+            let orig_ext = orig_path
+                .extension()
+                .or_else(|| Path::new(&item.file_name).extension())
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "jpg".to_string());
+
+            let out_ext = if settings.copy_originals {
+                orig_ext.as_str()
+            } else {
+                "jpg"
+            };
             let out_name = format!(
-                "S{:02}_{}_{:02}_{}_{}.jpg",
+                "S{:02}_{}_{:02}_{}_{}.{}",
                 sp_num,
                 side_tag,
                 idx + 1,
                 mode_tag,
-                stem
+                stem,
+                out_ext
             );
 
-            let jpeg_bytes = encode_jpeg_bytes(&rendered, quality)?;
+            let needs_render = settings.export_pdf || (settings.export_jpegs && !settings.copy_originals);
+            let mut rw = item.photo_width.max(0) as u32;
+            let mut rh = item.photo_height.max(0) as u32;
 
-            if settings.export_jpegs {
+            if settings.export_jpegs && settings.copy_originals {
                 let prints_dir = if settings.group_jpegs_by_size {
                     base_dir.join("prints").join(&mode_tag)
                 } else {
                     base_dir.join("prints")
                 };
                 std::fs::create_dir_all(&prints_dir)?;
-                std::fs::write(prints_dir.join(&out_name), &jpeg_bytes)?;
+                std::fs::copy(orig_path, prints_dir.join(&out_name))?;
                 jpegs_written += 1;
             }
 
-            if settings.export_pdf {
-                // For PDF embedding, use a clean 200-300 DPI JPEG (cap at 2400px for reasonable PDF size)
-                let pdf_img = if rw > 2400 || rh > 2400 {
-                    rendered.thumbnail(2400, 2400)
-                } else {
-                    rendered
-                };
-                let (pw, ph) = pdf_img.dimensions();
-                let pdf_bytes = if pw == rw && ph == rh {
-                    jpeg_bytes
-                } else {
-                    encode_jpeg_bytes(&pdf_img, 86)?
-                };
-                pdf_item_jpegs.insert(item.id, (pdf_bytes, pw, ph));
+            if needs_render {
+                let orig = decode_original_full_res(orig_path)?;
+                let rendered = render_print_photo(&orig, item, dpi);
+                let (rend_w, rend_h) = rendered.dimensions();
+
+                if !settings.copy_originals {
+                    rw = rend_w;
+                    rh = rend_h;
+                }
+
+                let mut encoded_jpeg: Option<Vec<u8>> = None;
+                if settings.export_jpegs && !settings.copy_originals {
+                    let jpeg_bytes = encode_jpeg_bytes(&rendered, quality)?;
+                    let prints_dir = if settings.group_jpegs_by_size {
+                        base_dir.join("prints").join(&mode_tag)
+                    } else {
+                        base_dir.join("prints")
+                    };
+                    std::fs::create_dir_all(&prints_dir)?;
+                    std::fs::write(prints_dir.join(&out_name), &jpeg_bytes)?;
+                    jpegs_written += 1;
+                    encoded_jpeg = Some(jpeg_bytes);
+                }
+
+                if settings.export_pdf {
+                    // For PDF embedding, use a clean 200-300 DPI JPEG (cap at 2400px for reasonable PDF size)
+                    let pdf_img = if rend_w > 2400 || rend_h > 2400 {
+                        rendered.thumbnail(2400, 2400)
+                    } else {
+                        rendered
+                    };
+                    let (pw, ph) = pdf_img.dimensions();
+                    let pdf_bytes = if pw == rend_w && ph == rend_h {
+                        match encoded_jpeg {
+                            Some(bytes) => bytes,
+                            None => encode_jpeg_bytes(&pdf_img, 86)?,
+                        }
+                    } else {
+                        encode_jpeg_bytes(&pdf_img, 86)?
+                    };
+                    pdf_item_jpegs.insert(item.id, (pdf_bytes, pw, ph));
+                }
             }
 
             manifest_lines.push(format!(
@@ -435,6 +492,7 @@ pub fn export_album(
 
     let settings = CoreExportSettings {
         export_jpegs: options.export_jpegs,
+        copy_originals: options.copy_originals,
         group_jpegs_by_size: options.group_jpegs_by_size,
         export_pdf: options.export_pdf,
         pdf_mode: &options.pdf_mode,
@@ -518,6 +576,7 @@ pub fn export_all_albums(
 
     let settings = CoreExportSettings {
         export_jpegs: options.export_jpegs,
+        copy_originals: options.copy_originals,
         group_jpegs_by_size: options.group_jpegs_by_size,
         export_pdf: options.export_pdf,
         pdf_mode: &options.pdf_mode,

@@ -107,6 +107,7 @@ pub struct PhotoFilter {
     pub tag_ids: Option<Vec<i64>>,
     pub orientation: Option<String>,
     pub color_family: Option<String>,
+    pub print_quality: Option<String>,
     pub warmth_min: Option<f64>,
     pub warmth_max: Option<f64>,
     pub sharpness_min: Option<f64>,
@@ -421,6 +422,26 @@ impl Db {
                 sql.push_str(&format!(" AND p.color_family = ?{}", bind_values.len()));
             }
         }
+        if let Some(ref pq) = filter.print_quality {
+            match pq.as_str() {
+                "print_ready" => {
+                    sql.push_str(" AND (p.width * p.height >= 1800000 AND MIN(p.width, p.height) >= 1050)");
+                }
+                "high" => {
+                    sql.push_str(" AND (p.width * p.height >= 8000000 AND MIN(p.width, p.height) >= 2000)");
+                }
+                "good" => {
+                    sql.push_str(" AND (p.width * p.height >= 1800000 AND MIN(p.width, p.height) >= 1050 AND NOT (p.width * p.height >= 8000000 AND MIN(p.width, p.height) >= 2000))");
+                }
+                "fair" => {
+                    sql.push_str(" AND (p.width * p.height >= 700000 AND MIN(p.width, p.height) >= 650 AND NOT (p.width * p.height >= 1800000 AND MIN(p.width, p.height) >= 1050))");
+                }
+                "low" => {
+                    sql.push_str(" AND (p.width * p.height < 700000 OR MIN(p.width, p.height) < 650)");
+                }
+                _ => {}
+            }
+        }
         if let Some(w_min) = filter.warmth_min {
             bind_values.push(w_min.into());
             sql.push_str(&format!(" AND p.warmth >= ?{}", bind_values.len()));
@@ -478,6 +499,8 @@ impl Db {
         let order_clause = match filter.sort_by.as_deref() {
             Some("date_asc") => " ORDER BY p.taken_at ASC, p.id ASC",
             Some("sharpness_desc") => " ORDER BY p.sharpness DESC, p.taken_at DESC",
+            Some("resolution_desc") => " ORDER BY (p.width * p.height) DESC, p.taken_at DESC",
+            Some("resolution_asc") => " ORDER BY (p.width * p.height) ASC, p.taken_at DESC",
             Some("warmth_desc") => " ORDER BY p.warmth DESC, p.taken_at DESC",
             Some("warmth_asc") => " ORDER BY p.warmth ASC, p.taken_at DESC",
             Some("busyness_asc") => " ORDER BY p.busyness ASC, p.taken_at DESC",

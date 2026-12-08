@@ -29,6 +29,7 @@ export function ExportModal(props: ExportModalProps) {
   const [scope, setScope] = createSignal<"single" | "all">("single");
   const [outputDir, setOutputDir] = createSignal("");
   const [exportJpegs, setExportJpegs] = createSignal(true);
+  const [copyOriginals, setCopyOriginals] = createSignal(false);
   const [groupBySize, setGroupBySize] = createSignal(true);
   const [exportPdf, setExportPdf] = createSignal(true);
   const [pdfMode, setPdfMode] = createSignal<"guide" | "print">("guide");
@@ -121,7 +122,7 @@ export function ExportModal(props: ExportModalProps) {
     }
 
     if (!exportJpegs() && !exportPdf()) {
-      props.onToast("Select at least JPEGs or PDF to export");
+      props.onToast("Select at least Photos or PDF to export");
       return;
     }
 
@@ -136,10 +137,12 @@ export function ExportModal(props: ExportModalProps) {
     });
 
     try {
+      const unitLabel = copyOriginals() ? "original file" : "print JPEG";
       if (isAll) {
         const res = await api.exportAllAlbums({
           output_dir: dir,
           export_jpegs: exportJpegs(),
+          copy_originals: copyOriginals(),
           group_jpegs_by_size: groupBySize(),
           export_pdf: exportPdf(),
           pdf_mode: pdfMode(),
@@ -150,13 +153,16 @@ export function ExportModal(props: ExportModalProps) {
         props.onToast(
           `Exported ${res.albums_exported.length} album${
             res.albums_exported.length === 1 ? "" : "s"
-          } (${res.total_jpegs_written} print JPEGs)`
+          } (${res.total_jpegs_written} ${unitLabel}${
+            res.total_jpegs_written === 1 ? "" : "s"
+          })`
         );
       } else if (album) {
         const res = await api.exportAlbum({
           album_id: album.id,
           output_dir: dir,
           export_jpegs: exportJpegs(),
+          copy_originals: copyOriginals(),
           group_jpegs_by_size: groupBySize(),
           export_pdf: exportPdf(),
           pdf_mode: pdfMode(),
@@ -164,7 +170,11 @@ export function ExportModal(props: ExportModalProps) {
           jpeg_quality: jpegQuality(),
         });
         setResult(res);
-        props.onToast(`Exported ${res.jpegs_written} print JPEGs`);
+        props.onToast(
+          `Exported ${res.jpegs_written} ${unitLabel}${
+            res.jpegs_written === 1 ? "" : "s"
+          }`
+        );
       }
     } catch (e) {
       props.onToast(`Export failed: ${String(e)}`);
@@ -387,7 +397,7 @@ export function ExportModal(props: ExportModalProps) {
               </div>
             </div>
 
-            {/* Per-Photo Print JPEGs */}
+            {/* Per-Photo Print Files */}
             <div class="export-option-card">
               <label class="checkbox-row">
                 <input
@@ -398,19 +408,46 @@ export function ExportModal(props: ExportModalProps) {
                 />
                 <div>
                   <div style={{ "font-weight": 600 }}>
-                    Individual Print JPEGs (from originals)
+                    {copyOriginals()
+                      ? "Original Source Files (copy without re-encoding)"
+                      : "Individual Print JPEGs (from originals)"}
                   </div>
                   <div style={{ "font-size": "11px", color: "var(--text-muted)" }}>
-                    Exports each placed photo in sRGB — cropped for Exact frames
-                    and uncropped for Fixed Short Edge frames.
+                    {copyOriginals()
+                      ? "Copies each placed photo byte-for-byte with original size, format, quality, EXIF & color profile."
+                      : "Exports each placed photo in sRGB — cropped for Exact frames and uncropped for Fixed Short Edge frames."}
                   </div>
                 </div>
               </label>
 
               <Show when={exportJpegs()}>
+                <div
+                  class="segmented"
+                  style={{ width: "100%", "margin-top": "8px" }}
+                >
+                  <button
+                    type="button"
+                    disabled={exporting()}
+                    class={`segmented-btn ${!copyOriginals() ? "active" : ""}`}
+                    style={{ flex: 1, "justify-content": "center" }}
+                    onClick={() => setCopyOriginals(false)}
+                  >
+                    Render Print JPEGs
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exporting()}
+                    class={`segmented-btn ${copyOriginals() ? "active" : ""}`}
+                    style={{ flex: 1, "justify-content": "center" }}
+                    onClick={() => setCopyOriginals(true)}
+                  >
+                    Copy Originals (No Re-encoding)
+                  </button>
+                </div>
+
                 <label
                   class="checkbox-row"
-                  style={{ "margin-left": "22px", "margin-top": "6px" }}
+                  style={{ "margin-left": "22px", "margin-top": "8px" }}
                 >
                   <input
                     type="checkbox"
@@ -479,38 +516,46 @@ export function ExportModal(props: ExportModalProps) {
             </div>
 
             {/* Resolution & Quality */}
-            <div class="field-row">
-              <div class="field">
-                <label class="field-label">Target Resolution</label>
-                <select
-                  class="select-input"
-                  value={dpi()}
-                  disabled={exporting()}
-                  onChange={(e) => setDpi(Number(e.currentTarget.value))}
-                >
-                  <option value={200}>200 DPI (Fast / Draft)</option>
-                  <option value={300}>300 DPI (Standard Photo Lab)</option>
-                  <option value={400}>400 DPI (Fine Art)</option>
-                </select>
+            <Show when={!copyOriginals() || exportPdf()}>
+              <div class="field-row">
+                <div class="field">
+                  <label class="field-label">
+                    {copyOriginals()
+                      ? "PDF Embed Resolution"
+                      : "Target Resolution"}
+                  </label>
+                  <select
+                    class="select-input"
+                    value={dpi()}
+                    disabled={exporting()}
+                    onChange={(e) => setDpi(Number(e.currentTarget.value))}
+                  >
+                    <option value={200}>200 DPI (Fast / Draft)</option>
+                    <option value={300}>300 DPI (Standard Photo Lab)</option>
+                    <option value={400}>400 DPI (Fine Art)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label">
+                    {copyOriginals()
+                      ? `PDF JPEG Quality (${jpegQuality()}%)`
+                      : `JPEG Quality (${jpegQuality()}%)`}
+                  </label>
+                  <input
+                    type="range"
+                    min={80}
+                    max={98}
+                    step={2}
+                    value={jpegQuality()}
+                    disabled={exporting()}
+                    style={{ "accent-color": "var(--accent)", "margin-top": "6px" }}
+                    onInput={(e) =>
+                      setJpegQuality(Number(e.currentTarget.value))
+                    }
+                  />
+                </div>
               </div>
-              <div class="field">
-                <label class="field-label">
-                  JPEG Quality ({jpegQuality()}%)
-                </label>
-                <input
-                  type="range"
-                  min={80}
-                  max={98}
-                  step={2}
-                  value={jpegQuality()}
-                  disabled={exporting()}
-                  style={{ "accent-color": "var(--accent)", "margin-top": "6px" }}
-                  onInput={(e) =>
-                    setJpegQuality(Number(e.currentTarget.value))
-                  }
-                />
-              </div>
-            </div>
+            </Show>
 
             {/* Progress */}
             <Show when={exporting() && progress()}>
@@ -547,7 +592,8 @@ export function ExportModal(props: ExportModalProps) {
                     <span>Export Complete</span>
                   </div>
                   <div style={{ "font-size": "12px", color: "var(--text-secondary)" }}>
-                    {res().jpegs_written} JPEG print
+                    {res().jpegs_written}{" "}
+                    {copyOriginals() ? "original file" : "JPEG print"}
                     {res().jpegs_written === 1 ? "" : "s"}
                     {res().pdf_path ? " + PDF" : ""} + print_manifest.txt saved
                     to:
@@ -606,7 +652,8 @@ export function ExportModal(props: ExportModalProps) {
                   <div style={{ "font-size": "12px", color: "var(--text-secondary)" }}>
                     {res().albums_exported.length} album
                     {res().albums_exported.length === 1 ? "" : "s"} exported (
-                    {res().total_jpegs_written} JPEG print
+                    {res().total_jpegs_written}{" "}
+                    {copyOriginals() ? "original file" : "JPEG print"}
                     {res().total_jpegs_written === 1 ? "" : "s"}) to:
                   </div>
                   <div

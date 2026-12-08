@@ -25,6 +25,7 @@ import {
   indexPhotosWithClip,
 } from "../ml/semanticEngine";
 import { ensurePhashes, hammingDistance } from "../utils/phash";
+import { evaluatePrintQuality } from "../utils/printQuality";
 
 export type ClusterGroupBy = "event" | "month" | "color" | "visual" | "clip";
 
@@ -582,6 +583,7 @@ export function ClusteredGallery(props: ClusteredGalleryProps) {
                         {(entry) => {
                           const photo = entry.photo;
                           const isSelected = () => props.selectedIds.has(photo.id);
+                          const pq = evaluatePrintQuality(photo.width, photo.height);
                           return (
                             <div
                               class={`photo-tile ${isSelected() ? "selected" : ""} ${photo.is_hidden ? "is-hidden" : ""}`}
@@ -624,21 +626,41 @@ export function ClusteredGallery(props: ClusteredGalleryProps) {
                                   <Show when={photo.sharpness < 0.28}>
                                     <span class="tile-blur-badge">Soft</span>
                                   </Show>
+                                  <Show when={pq.tier === "low" || pq.tier === "fair"}>
+                                    <span
+                                      class={`tile-res-badge ${pq.tier}`}
+                                      title={`${pq.label} · ${pq.megapixelsLabel} (max ${pq.maxPrint300Label} @ 300 DPI) — ${pq.summary}`}
+                                    >
+                                      {pq.shortLabel}
+                                    </span>
+                                  </Show>
                                 </div>
                               </div>
 
                               <div class="tile-overlay-bottom">
                                 <span class="tile-meta-text">{photo.file_name}</span>
-                                <span
-                                  style={{
-                                    width: "9px",
-                                    height: "9px",
-                                    "border-radius": "50%",
-                                    background: photo.dominant_hex,
-                                    border: "1px solid rgba(255,255,255,0.4)",
-                                    "flex-shrink": 0,
-                                  }}
-                                />
+                                <div class="tile-meta-right">
+                                  <span
+                                    class="tile-res-pill"
+                                    title={`${pq.label} · ${photo.width}×${photo.height} (max ${pq.maxPrint300Label} @ 300 DPI)`}
+                                  >
+                                    <span
+                                      class="tile-res-dot"
+                                      style={{ background: pq.color }}
+                                    />
+                                    <span>{pq.megapixelsLabel}</span>
+                                  </span>
+                                  <span
+                                    style={{
+                                      width: "9px",
+                                      height: "9px",
+                                      "border-radius": "50%",
+                                      background: photo.dominant_hex,
+                                      border: "1px solid rgba(255,255,255,0.4)",
+                                      "flex-shrink": 0,
+                                    }}
+                                  />
+                                </div>
                               </div>
 
                               <Show when={photo.album_ids.length > 0}>

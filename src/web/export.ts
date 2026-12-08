@@ -53,6 +53,14 @@ function stripExt(fileName: string): string {
   return idx > 0 ? fileName.slice(0, idx) : fileName;
 }
 
+function getFileExt(fileName: string): string {
+  const idx = fileName.lastIndexOf(".");
+  if (idx > 0 && idx < fileName.length - 1) {
+    return fileName.slice(idx + 1);
+  }
+  return "jpg";
+}
+
 async function canvasToJpegBytes(
   canvas: OffscreenCanvas | HTMLCanvasElement,
   quality: number
@@ -434,7 +442,7 @@ function triggerDownload(blob: Blob, filename: string): void {
 async function writeFileToDir(
   root: FileSystemDirectoryHandle,
   relPath: string,
-  data: Uint8Array | string
+  data: Uint8Array | Blob | string
 ): Promise<void> {
   const parts = relPath.split("/").filter(Boolean);
   let dir = root;
@@ -443,7 +451,7 @@ async function writeFileToDir(
   }
   const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
   const writable = await fh.createWritable();
-  if (typeof data === "string") {
+  if (typeof data === "string" || data instanceof Blob) {
     await writable.write(data);
   } else {
     const ab = data.buffer.slice(
@@ -483,10 +491,13 @@ export async function runWebExport(
     { bytes: Uint8Array; width: number; height: number }
   >();
   const zipEntries: Array<{ name: string; data: Uint8Array }> = [];
+  const copyOriginals = Boolean(options.copy_originals);
   const manifestLines: string[] = [
     `Pho Print Manifest — ${album.name}`,
     `Page size: ${album.page_width_mm.toFixed(0)}x${album.page_height_mm.toFixed(0)} mm (margin ${album.margin_mm.toFixed(0)} mm, gutter ${album.gutter_mm.toFixed(0)} mm)`,
-    `Target DPI: ${dpi} | JPEG Quality: ${quality}`,
+    copyOriginals
+      ? "Photo Export Mode: Original source files (byte-for-byte copy, no re-encoding)"
+      : `Target DPI: ${dpi} | JPEG Quality: ${quality}`,
     "================================================================",
     "",
   ];
@@ -507,7 +518,7 @@ export async function runWebExport(
       current: idx + 1,
       total: totalSteps,
       stage: "rendering",
-      message: `Rendering ${item.file_name} (${item.width_mm.toFixed(0)}×${item.height_mm.toFixed(0)} mm)`,
+      message: `${copyOriginals && !options.export_pdf ? "Copying" : "Rendering"} ${item.file_name} (${item.width_mm.toFixed(0)}×${item.height_mm.toFixed(0)} mm)`,
     });
 
     const file = await resolveFile(item.photo_id);
@@ -517,29 +528,46 @@ export async function runWebExport(
       );
     }
 
-    const res = await renderPrintPhotoJpeg(file, item, dpi, quality);
-    if (options.export_pdf) {
-      rendered.set(item.id, res);
+    const needsRender = options.export_pdf || (options.export_jpegs && !copyOriginals);
+    const renderedPhoto = needsRender
+      ? await renderPrintPhotoJpeg(file, item, dpi, quality)
+      : null;
+    if (options.export_pdf && renderedPhoto) {
+      rendered.set(item.id, renderedPhoto);
     }
 
     const sizeTag = `${Math.round(item.width_mm)}x${Math.round(item.height_mm)}mm`;
     const modeTag = item.sizing_mode === "fit_short_edge" ? "fit" : "exact";
-    const outName = `S${String(spreadIdx + 1).padStart(2, "0")}_${item.side}_${String(idx + 1).padStart(3, "0")}_${sanitizeName(stripExt(item.file_name))}_${sizeTag}.jpg`;
+    const outExt = copyOriginals ? getFileExt(file.name || item.file_name) : "jpg";
+    const outName = `S${String(spreadIdx + 1).padStart(2, "0")}_${item.side}_${String(idx + 1).padStart(3, "0")}_${sanitizeName(stripExt(item.file_name))}_${sizeTag}.${outExt}`;
     const relPath = options.group_jpegs_by_size
       ? `prints/${sizeTag}/${outName}`
       : `prints/${outName}`;
 
     if (options.export_jpegs) {
-      if (exportRoot) {
-        await writeFileToDir(exportRoot, relPath, res.bytes);
-      } else {
-        zipEntries.push({ name: relPath, data: res.bytes });
+      if (copyOriginals) {
+        if (exportRoot) {
+          await writeFileToDir(exportRoot, relPath, file);
+        } else {
+          zipEntries.push({
+            name: relPath,
+            data: new Uint8Array(await file.arrayBuffer()),
+          });
+        }
+      } else if (renderedPhoto) {
+        if (exportRoot) {
+          await writeFileToDir(exportRoot, relPath, renderedPhoto.bytes);
+        } else {
+          zipEntries.push({ name: relPath, data: renderedPhoto.bytes });
+        }
       }
       jpegsWritten++;
     }
 
+    const outW = copyOriginals ? item.photo_width : (renderedPhoto?.width ?? item.photo_width);
+    const outH = copyOriginals ? item.photo_height : (renderedPhoto?.height ?? item.photo_height);
     manifestLines.push(
-      `Spread ${String(spreadIdx + 1).padStart(2, "0")} (${item.side.padEnd(5)}) | ${item.width_mm.toFixed(1)}x${item.height_mm.toFixed(1)} mm [${modeTag}] | ${res.width}x${res.height} px | ${item.file_name}`
+      `Spread ${String(spreadIdx + 1).padStart(2, "0")} (${item.side.padEnd(5)}) | ${item.width_mm.toFixed(1)}x${item.height_mm.toFixed(1)} mm [${modeTag}] | ${outW}x${outH} px | ${item.file_name}`
     );
   }
 
@@ -667,10 +695,13 @@ export async function runWebExportAllAlbums(
       number,
       { bytes: Uint8Array; width: number; height: number }
     >();
+    const copyOriginals = Boolean(options.copy_originals);
     const manifestLines: string[] = [
       `Pho Print Manifest — ${album.name}`,
       `Page size: ${album.page_width_mm.toFixed(0)}x${album.page_height_mm.toFixed(0)} mm (margin ${album.margin_mm.toFixed(0)} mm, gutter ${album.gutter_mm.toFixed(0)} mm)`,
-      `Target DPI: ${dpi} | JPEG Quality: ${quality}`,
+      copyOriginals
+        ? "Photo Export Mode: Original source files (byte-for-byte copy, no re-encoding)"
+        : `Target DPI: ${dpi} | JPEG Quality: ${quality}`,
       "================================================================",
       "",
     ];
@@ -684,7 +715,7 @@ export async function runWebExportAllAlbums(
         current: step,
         total: Math.max(1, totalSteps),
         stage: "rendering",
-        message: `${prefix}Rendering ${item.file_name} (${item.width_mm.toFixed(0)}×${item.height_mm.toFixed(0)} mm)`,
+        message: `${prefix}${copyOriginals && !options.export_pdf ? "Copying" : "Rendering"} ${item.file_name} (${item.width_mm.toFixed(0)}×${item.height_mm.toFixed(0)} mm)`,
       });
 
       const file = await resolveFile(item.photo_id);
@@ -694,29 +725,49 @@ export async function runWebExportAllAlbums(
         );
       }
 
-      const res = await renderPrintPhotoJpeg(file, item, dpi, quality);
-      if (options.export_pdf) {
-        rendered.set(item.id, res);
+      const needsRender = options.export_pdf || (options.export_jpegs && !copyOriginals);
+      const renderedPhoto = needsRender
+        ? await renderPrintPhotoJpeg(file, item, dpi, quality)
+        : null;
+      if (options.export_pdf && renderedPhoto) {
+        rendered.set(item.id, renderedPhoto);
       }
 
       const sizeTag = `${Math.round(item.width_mm)}x${Math.round(item.height_mm)}mm`;
       const modeTag = item.sizing_mode === "fit_short_edge" ? "fit" : "exact";
-      const outName = `S${String(spreadIdx + 1).padStart(2, "0")}_${item.side}_${String(idx + 1).padStart(3, "0")}_${sanitizeName(stripExt(item.file_name))}_${sizeTag}.jpg`;
+      const outExt = copyOriginals ? getFileExt(file.name || item.file_name) : "jpg";
+      const outName = `S${String(spreadIdx + 1).padStart(2, "0")}_${item.side}_${String(idx + 1).padStart(3, "0")}_${sanitizeName(stripExt(item.file_name))}_${sizeTag}.${outExt}`;
       const relPath = options.group_jpegs_by_size
         ? `prints/${sizeTag}/${outName}`
         : `prints/${outName}`;
 
       if (options.export_jpegs) {
-        if (albumDir) {
-          await writeFileToDir(albumDir, relPath, res.bytes);
-        } else {
-          zipEntries.push({ name: `${folderName}/${relPath}`, data: res.bytes });
+        if (copyOriginals) {
+          if (albumDir) {
+            await writeFileToDir(albumDir, relPath, file);
+          } else {
+            zipEntries.push({
+              name: `${folderName}/${relPath}`,
+              data: new Uint8Array(await file.arrayBuffer()),
+            });
+          }
+        } else if (renderedPhoto) {
+          if (albumDir) {
+            await writeFileToDir(albumDir, relPath, renderedPhoto.bytes);
+          } else {
+            zipEntries.push({
+              name: `${folderName}/${relPath}`,
+              data: renderedPhoto.bytes,
+            });
+          }
         }
         jpegsWritten++;
       }
 
+      const outW = copyOriginals ? item.photo_width : (renderedPhoto?.width ?? item.photo_width);
+      const outH = copyOriginals ? item.photo_height : (renderedPhoto?.height ?? item.photo_height);
       manifestLines.push(
-        `Spread ${String(spreadIdx + 1).padStart(2, "0")} (${item.side.padEnd(5)}) | ${item.width_mm.toFixed(1)}x${item.height_mm.toFixed(1)} mm [${modeTag}] | ${res.width}x${res.height} px | ${item.file_name}`
+        `Spread ${String(spreadIdx + 1).padStart(2, "0")} (${item.side.padEnd(5)}) | ${item.width_mm.toFixed(1)}x${item.height_mm.toFixed(1)} mm [${modeTag}] | ${outW}x${outH} px | ${item.file_name}`
       );
     }
 

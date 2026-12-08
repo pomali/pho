@@ -20,6 +20,7 @@ import type {
   UpdateSpreadItemInput,
 } from "../types";
 import { analyzeRgba } from "./analysis";
+import { matchesPrintQualityFilter } from "../utils/printQuality";
 import { parseJpegExif } from "./exif";
 import { runWebExport, runWebExportAllAlbums } from "./export";
 import { idbDelete, idbGet, idbHasThumb, idbPut } from "./idb";
@@ -905,6 +906,12 @@ export async function queryPhotos(filter: PhotoFilter): Promise<PhotoRecord[]> {
     if (filter.color_family && p.color_family !== filter.color_family) {
       return false;
     }
+    if (
+      filter.print_quality &&
+      !matchesPrintQualityFilter(p.width, p.height, filter.print_quality)
+    ) {
+      return false;
+    }
     if (filter.warmth_min !== undefined && p.warmth < filter.warmth_min) {
       return false;
     }
@@ -963,6 +970,12 @@ export async function queryPhotos(filter: PhotoFilter): Promise<PhotoRecord[]> {
       break;
     case "sharpness_desc":
       list.sort((a, b) => b.sharpness - a.sharpness || b.taken_at - a.taken_at);
+      break;
+    case "resolution_desc":
+      list.sort((a, b) => b.width * b.height - a.width * a.height || b.taken_at - a.taken_at);
+      break;
+    case "resolution_asc":
+      list.sort((a, b) => a.width * a.height - b.width * b.height || b.taken_at - a.taken_at);
       break;
     case "warmth_desc":
       list.sort((a, b) => b.warmth - a.warmth || b.taken_at - a.taken_at);

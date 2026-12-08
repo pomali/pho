@@ -108,6 +108,7 @@ export interface PhotoFilter {
   tag_ids?: number[];
   orientation?: string;
   color_family?: string;
+  print_quality?: string;
   warmth_min?: number;
   warmth_max?: number;
   sharpness_min?: number;
@@ -197,6 +198,7 @@ export interface ExportOptions {
   album_id: number;
   output_dir: string;
   export_jpegs: boolean;
+  copy_originals?: boolean;
   group_jpegs_by_size: boolean;
   export_pdf: boolean;
   pdf_mode: "guide" | "print";
@@ -221,6 +223,7 @@ export interface ExportResult {
 export interface BatchExportOptions {
   output_dir: string;
   export_jpegs: boolean;
+  copy_originals?: boolean;
   group_jpegs_by_size: boolean;
   export_pdf: boolean;
   pdf_mode: "guide" | "print";

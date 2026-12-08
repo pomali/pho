@@ -895,6 +895,7 @@ export default function App() {
       ...prev,
       orientation: undefined,
       color_family: undefined,
+      print_quality: undefined,
       warmth_min: undefined,
       warmth_max: undefined,
       sharpness_min: undefined,
